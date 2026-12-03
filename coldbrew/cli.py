@@ -5,25 +5,34 @@ Usage:
         fetch one board, save it, filter what's new, show what passed
     python -m coldbrew.cli filter [--company X]
         re-check every stored job (run after editing config.yaml)
-    python -m coldbrew.cli jobs [--status pass|review|reject] [--company X] [--limit N]
+    python -m coldbrew.cli jobs [--status pass|review|reject] [--kept] [--company X] [--limit N]
         show stored jobs and why they got their verdict
+    python -m coldbrew.cli classify [--dry-run] [--limit N] [--yes]
+        ask Claude to judge and tag every pass/review job not yet classified
 
 Example:
     python -m coldbrew.cli greenhouse anthropic --limit 20
 """
 
 import argparse
+import os
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import anthropic
 import httpx
+from dotenv import load_dotenv
 from pydantic import ValidationError
 from rich.console import Console
+from rich.progress import Progress
 from rich.table import Table
 
+from coldbrew import costs
 from coldbrew.config import load_config
 from coldbrew.db import store
-from coldbrew.filters import rules
+from coldbrew.db.store import PROJECT_ROOT
+from coldbrew.filters import classifier, rules
 from coldbrew.models import Job
 from coldbrew.sources import greenhouse
 
@@ -150,15 +159,131 @@ def cmd_filter(company: str | None) -> int:
     return 0
 
 
-def cmd_jobs(company: str | None, status: str | None, limit: int) -> int:
+def print_kept(jobs: list[Job], title: str) -> None:
+    """The view you'll actually use: Claude's keepers with their tags."""
+    table = Table(title=title, show_lines=True)
+    table.add_column("Posted", justify="right", style="cyan", no_wrap=True)
+    table.add_column("Fit", no_wrap=True)
+    table.add_column("Company", style="magenta")
+    table.add_column("Title", style="bold")
+    table.add_column("Tags")
+    table.add_column("Why it fits", ratio=2)
+    table.add_column("Link", style="dim", overflow="fold")
+    for job in jobs:
+        fit_style = "green" if job.ai_fit == "high" else "yellow"
+        table.add_row(
+            format_age(job.hours_since_posted()),
+            f"[{fit_style}]{job.ai_fit}[/]",
+            job.company,
+            f"{job.title}\n[dim]{job.location}[/dim]",
+            f"{job.ai_track}\n{job.ai_timing}\n[dim]exp: {job.ai_experience}[/dim]",
+            job.ai_reason,
+            job.url,
+        )
+    console.print(table)
+
+
+def cmd_jobs(company: str | None, status: str | None, kept: bool, limit: int) -> int:
     conn = store.connect()
-    jobs = store.list_jobs(conn, limit=limit, company=company, status=status)
-    total = store.count_jobs(conn, company=company, status=status)
+    jobs = store.list_jobs(conn, limit=limit, company=company, status=status, kept=kept)
+    total = store.count_jobs(conn, company=company, status=status, kept=kept)
     if not jobs:
         console.print("No matching jobs stored.")
         return 0
-    label = " · ".join(x for x in [company, status] if x) or "all"
-    print_jobs(jobs, f"Stored jobs ({label}): {total} total (showing {len(jobs)})")
+    label = " · ".join(x for x in [company, status, "kept by Claude" if kept else None] if x) or "all"
+    heading = f"Stored jobs ({label}): {total} total (showing {len(jobs)})"
+    if kept:
+        print_kept(jobs, heading)
+    else:
+        print_jobs(jobs, heading)
+    return 0
+
+
+def cmd_classify(dry_run: bool, limit: int | None, yes: bool) -> int:
+    cfg = load_config()
+    model = cfg["classifier"]["model"]
+    conn = store.connect()
+    jobs = store.list_jobs(conn, limit=limit, to_classify=True)
+    if not jobs:
+        console.print("Nothing to classify: every pass/review job already has Claude's verdict.")
+        return 0
+
+    schema = classifier.build_schema(cfg)
+    system_prompt = classifier.build_system_prompt(cfg)
+
+    # Estimate before spending anything.
+    estimate = costs.estimate_usd(
+        [len(classifier.build_user_message(j)) for j in jobs], len(system_prompt), model, cfg,
+    )
+    spent = costs.month_to_date_usd(conn)
+    cap = cfg["costs"]["monthly_cap_usd"]
+    console.print(f"{len(jobs)} jobs to classify with [bold]{model}[/bold] · estimated cost ~${estimate:.3f}")
+    console.print(f"[dim]Spent this month so far: ${spent:.3f} of your ${cap:.2f} cap[/dim]")
+    if dry_run:
+        console.print("[dim]Dry run: nothing sent to Claude.[/dim]")
+        return 0
+
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        console.print("[red]No ANTHROPIC_API_KEY found.[/red] Put your key in .env (see .env.example).")
+        return 1
+
+    # Guardrails: ask before an unusually expensive run, or one that crosses the cap.
+    over_cap = spent + estimate > cap
+    if over_cap:
+        console.print(f"[yellow]Warning: this run would take you past your ${cap:.2f} monthly cap.[/yellow]")
+    if (over_cap or estimate > cfg["classifier"]["confirm_above_usd"]) and not yes:
+        if input("Continue? [y/N] ").strip().lower() != "y":
+            console.print("Cancelled.")
+            return 0
+
+    client = anthropic.Anthropic()
+    total_usage = classifier.Usage()
+    counts: Counter = Counter()
+
+    # Send several jobs at once. Only the API calls run in parallel threads;
+    # every database write happens here in the main thread, because a SQLite
+    # connection shouldn't be shared between threads.
+    with ThreadPoolExecutor(max_workers=cfg["classifier"]["concurrency"]) as pool, Progress(console=console) as progress:
+        task = progress.add_task("Classifying", total=len(jobs))
+        futures = [pool.submit(classifier.classify_job, client, job, cfg, schema, system_prompt) for job in jobs]
+        try:
+            for future in as_completed(futures):
+                result = future.result()
+                total_usage += result.usage
+                store.save_classification(conn, result.job_id, model, result.classification, result.error)
+                if result.error:
+                    counts["error"] += 1
+                    progress.console.print(f"[yellow]Job {result.job_id}: {result.error}[/yellow]")
+                else:
+                    counts["kept" if result.classification["keep"] else "dropped"] += 1
+                progress.advance(task)
+        except anthropic.AuthenticationError:
+            # A bad key fails every job; stop instead of sending the rest.
+            for f in futures:
+                f.cancel()
+            console.print("[red]Anthropic rejected the API key.[/red] Check ANTHROPIC_API_KEY in .env.")
+            return 1
+
+    run_cost = costs.cost_usd(total_usage, model, cfg)
+    store.log_run(
+        conn, "classify", model, fetched=len(jobs), new=0, duplicates=0, invalid=counts["error"],
+        passed=counts["kept"], rejected=counts["dropped"],
+        input_tokens=total_usage.input_tokens + total_usage.cache_write_tokens + total_usage.cache_read_tokens,
+        output_tokens=total_usage.output_tokens, cost_usd=run_cost,
+    )
+
+    console.print(
+        f"Classified {len(jobs)}: [green]{counts['kept']} kept[/green] · "
+        f"[red]{counts['dropped']} dropped[/red]" + (f" · [yellow]{counts['error']} errors (retried next run)[/yellow]" if counts["error"] else "")
+    )
+    console.print(
+        f"Cost: [bold]${run_cost:.4f}[/bold] · tokens in {total_usage.input_tokens:,} "
+        f"(+{total_usage.cache_read_tokens:,} from cache, {total_usage.cache_write_tokens:,} written to cache) · out {total_usage.output_tokens:,}"
+    )
+    month = costs.month_to_date_usd(conn)
+    style = "red" if month > cap else "dim"
+    console.print(f"[{style}]This month: ${month:.3f} of ${cap:.2f} cap[/]")
+    console.print("[dim]See the keepers with: python -m coldbrew.cli jobs --kept[/dim]")
     return 0
 
 
@@ -176,7 +301,17 @@ def main() -> int:
     jb = sub.add_parser("jobs", help="Show jobs stored in the database")
     jb.add_argument("--company", help="Only this company (board token)")
     jb.add_argument("--status", choices=[rules.PASS, rules.REVIEW, rules.REJECT], help="Only this verdict")
+    jb.add_argument("--kept", action="store_true", help="Only jobs Claude said to keep, with tags")
     jb.add_argument("--limit", type=int, default=25, help="Max rows to print (default 25)")
+
+    cl = sub.add_parser("classify", help="Ask Claude to judge and tag pass/review jobs")
+    cl.add_argument("--dry-run", action="store_true", help="Show count and estimated cost; send nothing")
+    cl.add_argument("--limit", type=int, help="Only classify this many (newest first)")
+    cl.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+
+    # Load ANTHROPIC_API_KEY (and later, other secrets) from .env into the
+    # environment. Real environment variables win, which is what GitHub Actions uses.
+    load_dotenv(PROJECT_ROOT / ".env")
 
     args = parser.parse_args()
     if args.command == "greenhouse":
@@ -184,7 +319,9 @@ def main() -> int:
     if args.command == "filter":
         return cmd_filter(args.company)
     if args.command == "jobs":
-        return cmd_jobs(args.company, args.status, args.limit)
+        return cmd_jobs(args.company, args.status, args.kept, args.limit)
+    if args.command == "classify":
+        return cmd_classify(args.dry_run, args.limit, args.yes)
     return 1
 
 

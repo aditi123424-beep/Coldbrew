@@ -36,11 +36,23 @@ def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
 # database. This list does. To add a column in a future phase: put it in
 # schema.sql (for brand-new databases) AND here (for existing ones).
 ADDED_COLUMNS = {
-    "jobs": {"filter_status": "TEXT", "filter_reasons": "TEXT"},
+    "jobs": {
+        # Phase 3
+        "filter_status": "TEXT", "filter_reasons": "TEXT",
+        # Phase 4
+        "ai_keep": "INTEGER", "ai_reason": "TEXT", "ai_experience": "TEXT",
+        "ai_category": "TEXT", "ai_timing": "TEXT", "ai_fit": "TEXT",
+        "ai_track": "TEXT", "ai_model": "TEXT", "ai_error": "TEXT", "classified_at": "TEXT",
+    },
     "runs": {
+        # Phase 3
         "passed": "INTEGER NOT NULL DEFAULT 0",
         "review": "INTEGER NOT NULL DEFAULT 0",
         "rejected": "INTEGER NOT NULL DEFAULT 0",
+        # Phase 4
+        "input_tokens": "INTEGER NOT NULL DEFAULT 0",
+        "output_tokens": "INTEGER NOT NULL DEFAULT 0",
+        "cost_usd": "REAL NOT NULL DEFAULT 0",
     },
 }
 
@@ -126,22 +138,34 @@ def log_run(
     conn: sqlite3.Connection, source: str, target: str,
     fetched: int, new: int, duplicates: int, invalid: int,
     passed: int = 0, review: int = 0, rejected: int = 0,
+    input_tokens: int = 0, output_tokens: int = 0, cost_usd: float = 0.0,
 ) -> None:
     with conn:
         conn.execute(
             """
             INSERT INTO runs (started_at, source, target, fetched, new, duplicates, invalid,
-                              passed, review, rejected)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              passed, review, rejected, input_tokens, output_tokens, cost_usd)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (datetime.now(timezone.utc).isoformat(), source, target, fetched, new, duplicates,
-             invalid, passed, review, rejected),
+             invalid, passed, review, rejected, input_tokens, output_tokens, cost_usd),
         )
 
 
-def _where(company: str | None, status: str | None, unfiltered: bool = False) -> tuple[str, list]:
+def _where(
+    company: str | None, status: str | None, unfiltered: bool = False,
+    to_classify: bool = False, kept: bool = False,
+) -> tuple[str, list]:
     """Build a WHERE clause from optional filters, keeping values as ? placeholders."""
     clauses, params = [], []
+    if to_classify:
+        # Survivors of the rules filter that Claude hasn't judged yet
+        # (or whose last attempt failed: classified_at stays NULL on error).
+        clauses.append("filter_status IN ('pass', 'review') AND classified_at IS NULL")
+    if kept:
+        # Claude said keep AND the rules haven't since rejected it (e.g. after
+        # you tightened config.yaml and re-ran `filter`).
+        clauses.append("ai_keep = 1 AND filter_status != 'reject'")
     if company:
         clauses.append("company = ?")
         params.append(company)
@@ -156,10 +180,11 @@ def _where(company: str | None, status: str | None, unfiltered: bool = False) ->
 def list_jobs(
     conn: sqlite3.Connection, limit: int | None = 25,
     company: str | None = None, status: str | None = None, unfiltered: bool = False,
+    to_classify: bool = False, kept: bool = False,
 ) -> list[Job]:
     """Stored jobs, newest posting first. Rows come back as Job objects, so the
     rest of the code never deals with raw database rows."""
-    where, params = _where(company, status, unfiltered)
+    where, params = _where(company, status, unfiltered, to_classify, kept)
     sql = f"SELECT * FROM jobs{where} ORDER BY posted_at DESC NULLS LAST"
     if limit is not None:
         sql += " LIMIT ?"
@@ -168,8 +193,9 @@ def list_jobs(
     return [Job.model_validate(dict(row)) for row in conn.execute(sql, params)]
 
 
-def count_jobs(conn: sqlite3.Connection, company: str | None = None, status: str | None = None) -> int:
-    where, params = _where(company, status)
+def count_jobs(conn: sqlite3.Connection, company: str | None = None, status: str | None = None,
+               kept: bool = False) -> int:
+    where, params = _where(company, status, kept=kept)
     return conn.execute(f"SELECT COUNT(*) FROM jobs{where}", params).fetchone()[0]
 
 
@@ -179,4 +205,27 @@ def save_verdicts(conn: sqlite3.Connection, verdicts: list[tuple[int, str, list[
         conn.executemany(
             "UPDATE jobs SET filter_status = ?, filter_reasons = ? WHERE id = ?",
             [(status, json.dumps(reasons), job_id) for job_id, status, reasons in verdicts],
+        )
+
+
+def save_classification(conn: sqlite3.Connection, job_id: int, model: str,
+                        classification: dict | None, error: str | None) -> None:
+    """Store Claude's verdict for one job. On error, classified_at stays NULL so
+    the job is retried on the next `classify` run."""
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        if error:
+            conn.execute("UPDATE jobs SET ai_error = ?, ai_model = ? WHERE id = ?", (error, model, job_id))
+            return
+        c = classification
+        conn.execute(
+            """
+            UPDATE jobs SET
+                ai_keep = ?, ai_reason = ?, ai_experience = ?, ai_category = ?,
+                ai_timing = ?, ai_fit = ?, ai_track = ?, ai_model = ?,
+                ai_error = NULL, classified_at = ?
+            WHERE id = ?
+            """,
+            (int(c["keep"]), c["reason"], c["detected_experience"], c["category"],
+             c["timing_tag"], c["fit"], c["resume_track"], model, now, job_id),
         )

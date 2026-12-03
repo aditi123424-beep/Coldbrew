@@ -3,3 +3,5 @@ rich==15.0.0
 pydantic==2.14.4
 pyyaml==6.0.4
 pytest==9.2.0
+anthropic==2.17.0
+python-dotenv==1.2.4

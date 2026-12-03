@@ -243,3 +243,49 @@ categories:
     - security
     - SRE
     - DevOps
+
+# ---------------------------------------------------------------------------
+# Phase 4: Claude classifier
+# ---------------------------------------------------------------------------
+
+# Each role gets exactly ONE resume track. Claude picks a category from these
+# lists; the track is whichever list contains it. Rename tracks, move
+# categories between them, or split a track: no code changes needed.
+resume_tracks:
+  Growth & Marketing:
+    - growth
+    - marketing
+    - product marketing
+    - content marketing
+    - social media marketing
+    - product
+  GTM & Sales:
+    - go-to-market
+    - sales
+    - business development
+    - customer success
+  Operations:
+    - operations
+    - office/admin assistant
+    - associate/analyst
+    - general entry-level
+
+classifier:
+  model: claude-haiku-5-5
+  effort: low          # low | medium | high. Low is plenty for "read and fill in a form".
+  max_tokens: 2048     # ceiling on Claude's reply (its brief reasoning + the JSON)
+  concurrency: 5       # how many jobs to send at once
+  # Ask before a single run that would cost more than this (USD).
+  confirm_above_usd: 0.50
+
+costs:
+  # Warn when this calendar month's Claude spend passes this (USD).
+  monthly_cap_usd: 5.00
+  # USD per million tokens, from Anthropic's pricing page (checked 2026-12-03).
+  # Cache writes cost 1.25x input; cache reads 0.1x input.
+  prices_per_million:
+    claude-haiku-5-5:
+      input: 0.10
+      output: 0.50
+      cache_write: 0.125
+      cache_read: 0.01

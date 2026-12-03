@@ -18,7 +18,18 @@ CREATE TABLE IF NOT EXISTS jobs (
     first_seen_at  TEXT NOT NULL,            -- when Coldbrew first found it
     last_seen_at   TEXT NOT NULL,            -- last run that still saw it (spots closed jobs later)
     filter_status  TEXT,                     -- pass / review / reject (NULL = not filtered yet)
-    filter_reasons TEXT                      -- JSON list of reasons, e.g. ["location: London, UK"]
+    filter_reasons TEXT,                     -- JSON list of reasons, e.g. ["location: London, UK"]
+    -- Claude classifier (Phase 4). All NULL until classified.
+    ai_keep        INTEGER,                  -- 1 = keep, 0 = drop (SQLite has no true boolean)
+    ai_reason      TEXT,                     -- one-line why-it-fits, shown in the digest
+    ai_experience  TEXT,
+    ai_category    TEXT,
+    ai_timing      TEXT,                     -- ASAP / Spring part-time / Summer intern / Full-time
+    ai_fit         TEXT,                     -- high / medium
+    ai_track       TEXT,                     -- resume track, derived from category via config.yaml
+    ai_model       TEXT,
+    ai_error       TEXT,                     -- set if classification failed; retried next run
+    classified_at  TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs (posted_at);
@@ -34,5 +45,10 @@ CREATE TABLE IF NOT EXISTS runs (
     invalid     INTEGER NOT NULL DEFAULT 0,  -- jobs that failed validation and were skipped
     passed      INTEGER NOT NULL DEFAULT 0,  -- filter results for jobs checked this run
     review      INTEGER NOT NULL DEFAULT 0,
-    rejected    INTEGER NOT NULL DEFAULT 0
+    rejected    INTEGER NOT NULL DEFAULT 0,
+    -- Claude usage for the run. For a "classify" run: fetched = jobs sent,
+    -- passed = kept, rejected = dropped, invalid = errors.
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL NOT NULL DEFAULT 0
 );

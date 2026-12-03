@@ -23,6 +23,15 @@ class Job(BaseModel):
     description: str | None = None  # plain text (HTML already stripped)
     filter_status: str | None = None          # pass / review / reject
     filter_reasons: list[str] = []
+    # Claude classifier (Phase 4); None until classified
+    ai_keep: bool | None = None
+    ai_reason: str | None = None
+    ai_experience: str | None = None
+    ai_category: str | None = None
+    ai_timing: str | None = None
+    ai_fit: str | None = None
+    ai_track: str | None = None
+    ai_error: str | None = None
 
     @field_validator("filter_reasons", mode="before")
     @classmethod
