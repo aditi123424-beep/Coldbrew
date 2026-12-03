@@ -5,12 +5,14 @@ Everything downstream (database, filters, digest) only ever sees Job, so adding 
 new source never requires changing the rest of the system.
 """
 
+import json
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, field_validator
 
 
 class Job(BaseModel):
+    id: int | None = None     # database row id; None until saved
     source: str               # which source found it, e.g. "greenhouse"
     source_job_id: str        # the source's own id for the posting
     company: str              # board token for now; real display names later
@@ -18,7 +20,19 @@ class Job(BaseModel):
     location: str = ""
     url: str                  # direct link to the application page
     posted_at: datetime | None = None
-    description: str | None = None  # filled in from Phase 3 when filters need it
+    description: str | None = None  # plain text (HTML already stripped)
+    filter_status: str | None = None          # pass / review / reject
+    filter_reasons: list[str] = []
+
+    @field_validator("filter_reasons", mode="before")
+    @classmethod
+    def parse_reasons(cls, value):
+        # The database stores the list as JSON text; turn it back into a list.
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
 
     @field_validator("title", "company", "location")
     @classmethod

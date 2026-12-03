@@ -5,6 +5,7 @@ We use Python's built-in sqlite3 module and plain SQL so you can see exactly
 what's happening.
 """
 
+import json
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -26,7 +27,32 @@ def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     # Safe to run every time thanks to IF NOT EXISTS.
     conn.executescript(SCHEMA_PATH.read_text())
+    migrate(conn)
     return conn
+
+
+# Columns added after a table was first created. "CREATE TABLE IF NOT EXISTS"
+# skips tables that already exist, so it can't add columns to your existing
+# database. This list does. To add a column in a future phase: put it in
+# schema.sql (for brand-new databases) AND here (for existing ones).
+ADDED_COLUMNS = {
+    "jobs": {"filter_status": "TEXT", "filter_reasons": "TEXT"},
+    "runs": {
+        "passed": "INTEGER NOT NULL DEFAULT 0",
+        "review": "INTEGER NOT NULL DEFAULT 0",
+        "rejected": "INTEGER NOT NULL DEFAULT 0",
+    },
+}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    with conn:
+        for table, columns in ADDED_COLUMNS.items():
+            # PRAGMA table_info lists a table's current columns.
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, col_type in columns.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
 
 
 def dedupe_key(job: Job) -> str:
@@ -76,9 +102,19 @@ def save_jobs(conn: sqlite3.Connection, jobs: list[Job]) -> tuple[list[Job], int
                 new_jobs.append(job)
             else:
                 duplicates += 1
+                # COALESCE keeps the existing description if there is one, and
+                # fills it in if it's missing (jobs saved before Phase 3 have none).
+                # A newly added description means the job needs filtering again.
                 conn.execute(
-                    "UPDATE jobs SET last_seen_at = ? WHERE url = ? OR dedupe_key = ?",
-                    (now, job.url, key),
+                    """
+                    UPDATE jobs SET
+                        last_seen_at = ?,
+                        filter_status = CASE WHEN description IS NULL AND ? IS NOT NULL
+                                             THEN NULL ELSE filter_status END,
+                        description = COALESCE(description, ?)
+                    WHERE url = ? OR dedupe_key = ?
+                    """,
+                    (now, job.description, job.description, job.url, key),
                 )
     # The "?" placeholders above matter: sqlite3 fills them in safely. Never build
     # SQL by pasting strings together, or a job title like "x'; DROP TABLE jobs"
@@ -89,32 +125,58 @@ def save_jobs(conn: sqlite3.Connection, jobs: list[Job]) -> tuple[list[Job], int
 def log_run(
     conn: sqlite3.Connection, source: str, target: str,
     fetched: int, new: int, duplicates: int, invalid: int,
+    passed: int = 0, review: int = 0, rejected: int = 0,
 ) -> None:
     with conn:
         conn.execute(
             """
-            INSERT INTO runs (started_at, source, target, fetched, new, duplicates, invalid)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO runs (started_at, source, target, fetched, new, duplicates, invalid,
+                              passed, review, rejected)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (datetime.now(timezone.utc).isoformat(), source, target, fetched, new, duplicates, invalid),
+            (datetime.now(timezone.utc).isoformat(), source, target, fetched, new, duplicates,
+             invalid, passed, review, rejected),
         )
 
 
-def list_jobs(conn: sqlite3.Connection, limit: int = 25, company: str | None = None) -> list[Job]:
+def _where(company: str | None, status: str | None, unfiltered: bool = False) -> tuple[str, list]:
+    """Build a WHERE clause from optional filters, keeping values as ? placeholders."""
+    clauses, params = [], []
+    if company:
+        clauses.append("company = ?")
+        params.append(company)
+    if status:
+        clauses.append("filter_status = ?")
+        params.append(status)
+    if unfiltered:
+        clauses.append("filter_status IS NULL")
+    return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+
+def list_jobs(
+    conn: sqlite3.Connection, limit: int | None = 25,
+    company: str | None = None, status: str | None = None, unfiltered: bool = False,
+) -> list[Job]:
     """Stored jobs, newest posting first. Rows come back as Job objects, so the
     rest of the code never deals with raw database rows."""
-    sql = "SELECT * FROM jobs"
-    params: list = []
-    if company:
-        sql += " WHERE company = ?"
-        params.append(company)
-    sql += " ORDER BY posted_at DESC NULLS LAST LIMIT ?"
-    params.append(limit)
-    # Job ignores extra columns (id, dedupe_key, first_seen_at...) it doesn't define.
+    where, params = _where(company, status, unfiltered)
+    sql = f"SELECT * FROM jobs{where} ORDER BY posted_at DESC NULLS LAST"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    # Job ignores extra columns (dedupe_key, first_seen_at...) it doesn't define.
     return [Job.model_validate(dict(row)) for row in conn.execute(sql, params)]
 
 
-def count_jobs(conn: sqlite3.Connection, company: str | None = None) -> int:
-    if company:
-        return conn.execute("SELECT COUNT(*) FROM jobs WHERE company = ?", (company,)).fetchone()[0]
-    return conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+def count_jobs(conn: sqlite3.Connection, company: str | None = None, status: str | None = None) -> int:
+    where, params = _where(company, status)
+    return conn.execute(f"SELECT COUNT(*) FROM jobs{where}", params).fetchone()[0]
+
+
+def save_verdicts(conn: sqlite3.Connection, verdicts: list[tuple[int, str, list[str]]]) -> None:
+    """verdicts: (job id, status, reasons). Reasons are stored as JSON text."""
+    with conn:
+        conn.executemany(
+            "UPDATE jobs SET filter_status = ?, filter_reasons = ? WHERE id = ?",
+            [(status, json.dumps(reasons), job_id) for job_id, status, reasons in verdicts],
+        )

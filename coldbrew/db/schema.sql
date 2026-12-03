@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     posted_at      TEXT,                     -- when the company posted it (may be unknown)
     description    TEXT,
     first_seen_at  TEXT NOT NULL,            -- when Coldbrew first found it
-    last_seen_at   TEXT NOT NULL             -- last run that still saw it (spots closed jobs later)
+    last_seen_at   TEXT NOT NULL,            -- last run that still saw it (spots closed jobs later)
+    filter_status  TEXT,                     -- pass / review / reject (NULL = not filtered yet)
+    filter_reasons TEXT                      -- JSON list of reasons, e.g. ["location: London, UK"]
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs (posted_at);
@@ -29,5 +31,8 @@ CREATE TABLE IF NOT EXISTS runs (
     fetched     INTEGER NOT NULL,
     new         INTEGER NOT NULL,
     duplicates  INTEGER NOT NULL,
-    invalid     INTEGER NOT NULL DEFAULT 0   -- jobs that failed validation and were skipped
+    invalid     INTEGER NOT NULL DEFAULT 0,  -- jobs that failed validation and were skipped
+    passed      INTEGER NOT NULL DEFAULT 0,  -- filter results for jobs checked this run
+    review      INTEGER NOT NULL DEFAULT 0,
+    rejected    INTEGER NOT NULL DEFAULT 0
 );

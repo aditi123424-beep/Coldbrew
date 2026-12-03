@@ -1,0 +1,245 @@
+# Coldbrew settings. Edit freely: no code changes needed.
+# After editing, re-check stored jobs with:  python -m coldbrew.cli filter
+#
+# How words are matched (all lists below):
+#   - Whole words only: "intern" does NOT match "internal".
+#   - Case-insensitive, EXCEPT short ALL-CAPS terms (3 letters or fewer, like "NYC",
+#     "CA", "US"), which must match exactly, so "us" in "join us" isn't "US".
+#   - A trailing "s" is allowed: "analyst" also matches "analysts".
+
+experience:
+  # Jobs requiring more than this many years are rejected. "3+ years" passes.
+  max_years: 3
+
+  # Titles with these words are treated as senior and rejected UNLESS the
+  # description has early-career language (description beats title).
+  # "Manager" and "Lead" are deliberately not here: at many companies they're
+  # 0-3 year roles, so those go to Claude instead. "Staff" isn't here because
+  # "Staff Accountant" is entry-level.
+  senior_title_words:
+    - VP
+    - Vice President
+    - Director
+    - Head of
+    - Chief
+    - Principal
+    - Senior
+    - Sr.
+
+  # Description phrases that mark a role as early-career.
+  early_career_phrases:
+    - new grad
+    - new graduate
+    - recent grad
+    - recent graduate
+    - early career
+    - early-career
+    - early talent
+    - entry level
+    - entry-level
+    - university grad
+    - college grad
+    - rotational program
+    - apprenticeship
+    - no experience required
+    - no prior experience
+
+  # Title words that mark a role as early-career.
+  early_career_title_words:
+    - intern
+    - internship
+    - associate
+    - analyst
+    - coordinator
+    - assistant
+    - junior
+    - Jr.
+    - apprentice
+    - fellow
+    - early career
+    - new grad
+    - entry level
+    - entry-level
+
+undergrad:
+  # Reject if the description says any of these...
+  undergrad_only_phrases:
+    - pursuing a bachelor
+    - pursuing an undergraduate
+    - pursuing a BA
+    - pursuing a BS
+    - currently enrolled in an undergraduate
+    - enrolled undergraduate
+    - undergraduate students only
+    - rising sophomore
+    - rising junior
+    - rising senior
+    - sophomore or junior
+    - junior or senior
+    - class of 2027
+    - class of 2028
+    - class of 2029
+    - class of 2030
+  # ...UNLESS it also says one of these (open to grad students / recent grads).
+  open_to_grads_phrases:
+    - graduate student
+    - graduate students
+    - graduate program
+    - graduate degree
+    - master's
+    - masters
+    - MBA
+    - PhD
+    - Ph.D.
+    - recent grad
+    - recent graduate
+    - or graduate
+
+locations:
+  # A job passes if ANY of its listed locations matches one of these.
+  cities:
+    - New York
+    - New York City
+    - NYC
+    - Manhattan
+    - Brooklyn
+    - Chicago
+    - Boston
+    - Austin
+  # Abbreviation: full name. Matches "Atlanta, GA" and "Atlanta, Georgia".
+  states:
+    CA: California
+    MI: Michigan
+    NY: New York
+    NJ: New Jersey
+    CT: Connecticut
+    RI: Rhode Island
+    MA: Massachusetts
+    DC: District of Columbia
+    GA: Georgia
+    FL: Florida
+    NC: North Carolina
+  # California cities that companies often write without ", CA".
+  california_cities:
+    - San Francisco
+    - SF
+    - Bay Area
+    - Silicon Valley
+    - Los Angeles
+    - San Diego
+    - San Jose
+    - Palo Alto
+    - Mountain View
+    - Menlo Park
+    - Redwood City
+    - San Mateo
+    - Santa Clara
+    - Sunnyvale
+    - Oakland
+    - Berkeley
+    - Santa Monica
+    - Irvine
+    - Sacramento
+  remote_words:
+    - remote
+    - work from home
+    - distributed
+    - anywhere
+  us_words:
+    - United States
+    - USA
+    - US
+    - U.S.
+    - U.S.A.
+  # Too vague to judge: sent to Claude instead of rejected.
+  ambiguous_words:
+    - hybrid
+    - flexible
+    - multiple locations
+    - various
+  # Signs a location is outside the US even though it contains an allowed
+  # word ("Toronto, ON, CA" ends in CA; Georgia is also a country).
+  non_us_hints:
+    - Canada
+    - Toronto
+    - Vancouver
+    - Montreal
+    - Ontario
+    - ", ON"
+    - ", BC"
+    - ", QC"
+    - Tbilisi
+    - Mexico
+    - United Kingdom
+    - UK
+    - Europe
+    - EMEA
+    - APAC
+    - LATAM
+
+categories:
+  # Title has an include word and no exclude word: PASS.
+  # Title has only exclude words: REJECT.
+  # Both or neither: REVIEW (Claude decides).
+  include:
+    - growth
+    - GTM
+    - go-to-market
+    - marketing
+    - marketer
+    - product marketing
+    - content
+    - social media
+    - community
+    - brand
+    - product
+    - sales
+    - account executive
+    - account manager
+    - business development
+    - BDR
+    - SDR
+    - partnerships
+    - customer success
+    - customer experience
+    - operations
+    - ops
+    - strategy
+    - analyst
+    - associate
+    - coordinator
+    - assistant
+    - administrative
+    - admin
+    - office manager
+    - receptionist
+    - generalist
+    - intern
+    - internship
+    - new grad
+    - entry level
+    - part-time
+    - part time
+  exclude:
+    - engineer
+    - engineering
+    - developer
+    - scientist
+    - data science
+    - research
+    - researcher
+    - architect
+    - attorney
+    - counsel
+    - lawyer
+    - nurse
+    - physician
+    - pharmacist
+    - technician
+    - machine learning
+    - ML
+    - designer
+    - design
+    - security
+    - SRE
+    - DevOps

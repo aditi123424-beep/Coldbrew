@@ -10,6 +10,7 @@ Docs: https://docs.greenhouse.io/job-board.html
 import httpx
 
 from coldbrew.models import Job
+from coldbrew.text import html_to_text
 
 SOURCE = "greenhouse"
 BASE_URL = "https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs"
@@ -27,7 +28,10 @@ def fetch_jobs(board_token: str) -> list[dict]:
     """Return the raw list of open jobs for one Greenhouse board, exactly as
     Greenhouse sends them. to_job() turns each one into a Job."""
     url = BASE_URL.format(board_token=board_token)
-    response = httpx.get(url, timeout=TIMEOUT_SECONDS)
+    # content=true adds each job's full description, which the experience and
+    # undergrad filters need. It makes the response much bigger (~10 MB for a
+    # 650-job board) but Greenhouse is free and that's fine once an hour.
+    response = httpx.get(url, params={"content": "true"}, timeout=TIMEOUT_SECONDS)
 
     # 404 means the slug is wrong. Give a clear message instead of a stack trace.
     if response.status_code == 404:
@@ -59,4 +63,5 @@ def to_job(raw: dict, board_token: str) -> Job:
         # we fall back to updated_at in case some boards omit it.
         # pydantic turns the ISO text into a real datetime for us.
         posted_at=raw.get("first_published") or raw.get("updated_at"),
+        description=html_to_text(raw.get("content")) or None,
     )
