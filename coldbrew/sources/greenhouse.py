@@ -7,10 +7,11 @@ The Job Board API lets anyone read open jobs with a plain GET request, no API ke
 Docs: https://docs.greenhouse.io/job-board.html
 """
 
-from datetime import datetime, timezone
-
 import httpx
 
+from coldbrew.models import Job
+
+SOURCE = "greenhouse"
 BASE_URL = "https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs"
 
 # Why a timeout: without one, a slow server could hang the request forever.
@@ -23,11 +24,8 @@ class BoardNotFound(Exception):
 
 
 def fetch_jobs(board_token: str) -> list[dict]:
-    """Return the raw list of open jobs for one Greenhouse board.
-
-    We return Greenhouse's dicts unchanged for now. Phase 2 converts them
-    into Coldbrew's shared Job model.
-    """
+    """Return the raw list of open jobs for one Greenhouse board, exactly as
+    Greenhouse sends them. to_job() turns each one into a Job."""
     url = BASE_URL.format(board_token=board_token)
     response = httpx.get(url, timeout=TIMEOUT_SECONDS)
 
@@ -42,25 +40,23 @@ def fetch_jobs(board_token: str) -> list[dict]:
     return data["jobs"]
 
 
-def posted_at(job: dict) -> datetime | None:
-    """When the job first went live.
+def to_job(raw: dict, board_token: str) -> Job:
+    """Translate one Greenhouse job dict into Coldbrew's shared Job.
 
-    Why first_published over updated_at: updated_at changes on every recruiter edit,
-    so an old job can look brand new. first_published is when it was actually posted.
-    It isn't in the docs' list example but the live API returns it, so we fall back
-    to updated_at in case some boards omit it.
+    This is the only place that knows Greenhouse's field names. pydantic checks
+    the result: a missing title or an unparseable date raises ValidationError here.
     """
-    raw = job.get("first_published") or job.get("updated_at")
-    if not raw:
-        return None
-    # Greenhouse sends ISO 8601 with a UTC offset, e.g. "2026-12-02T14:03:00-05:00".
-    # fromisoformat keeps the offset, so the comparison below is time-zone-correct.
-    return datetime.fromisoformat(raw)
-
-
-def hours_since_posted(job: dict) -> float | None:
-    """Hours between the posting time and now (both in UTC)."""
-    posted = posted_at(job)
-    if posted is None:
-        return None
-    return (datetime.now(timezone.utc) - posted).total_seconds() / 3600
+    return Job(
+        source=SOURCE,
+        source_job_id=str(raw["id"]),
+        company=board_token,
+        title=raw.get("title", ""),
+        location=(raw.get("location") or {}).get("name", ""),
+        url=raw["absolute_url"],
+        # Why first_published over updated_at: updated_at changes on every recruiter
+        # edit, so an old job can look brand new. first_published is when it actually
+        # went live. It isn't in the docs' list example but the live API returns it;
+        # we fall back to updated_at in case some boards omit it.
+        # pydantic turns the ISO text into a real datetime for us.
+        posted_at=raw.get("first_published") or raw.get("updated_at"),
+    )
