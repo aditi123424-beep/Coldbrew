@@ -43,6 +43,8 @@ ADDED_COLUMNS = {
         "ai_keep": "INTEGER", "ai_reason": "TEXT", "ai_experience": "TEXT",
         "ai_category": "TEXT", "ai_timing": "TEXT", "ai_fit": "TEXT",
         "ai_track": "TEXT", "ai_model": "TEXT", "ai_error": "TEXT", "classified_at": "TEXT",
+        # Phase 5
+        "posted_approx": "INTEGER NOT NULL DEFAULT 0", "company_id": "INTEGER",
     },
     "runs": {
         # Phase 3
@@ -65,6 +67,31 @@ def migrate(conn: sqlite3.Connection) -> None:
             for name, col_type in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
+    _seed_companies_from_jobs(conn)
+
+
+def _seed_companies_from_jobs(conn: sqlite3.Connection) -> None:
+    """One-time Phase 5 data migration. Before Phase 5, jobs.company held the
+    Greenhouse slug ("anthropic") and there was no companies table. This adds
+    each of those boards to companies and switches its jobs to the display name
+    ("Anthropic"), so the same role from YC and Ashby can match up later."""
+    if conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]:
+        return  # already done
+    slugs = [r[0] for r in conn.execute("SELECT DISTINCT company FROM jobs WHERE source = 'greenhouse'")]
+    if not slugs:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        for slug in slugs:
+            name = slug.replace("-", " ").title()
+            cur = conn.execute(
+                "INSERT INTO companies (name, ats, slug, discovered_via, added_at) VALUES (?, 'greenhouse', ?, 'migrated', ?)",
+                (name, slug, now),
+            )
+            for row in conn.execute("SELECT id, title, location FROM jobs WHERE company = ?", (slug,)).fetchall():
+                key = "|".join(p.lower() for p in (name, row["title"], row["location"]))
+                conn.execute("UPDATE jobs SET company = ?, company_id = ?, dedupe_key = ? WHERE id = ?",
+                             (name, cur.lastrowid, key, row["id"]))
 
 
 def dedupe_key(job: Job) -> str:
@@ -98,15 +125,15 @@ def save_jobs(conn: sqlite3.Connection, jobs: list[Job]) -> tuple[list[Job], int
             cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO jobs
-                    (source, source_job_id, company, title, location, url, dedupe_key,
-                     posted_at, description, first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (source, source_job_id, company, company_id, title, location, url, dedupe_key,
+                     posted_at, posted_approx, description, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    job.source, job.source_job_id, job.company, job.title, job.location,
-                    job.url, key,
+                    job.source, job.source_job_id, job.company, job.company_id, job.title,
+                    job.location, job.url, key,
                     job.posted_at.isoformat() if job.posted_at else None,
-                    job.description, now, now,
+                    int(job.posted_approx), job.description, now, now,
                 ),
             )
             # rowcount is 1 if a row was inserted, 0 if it was ignored.
@@ -229,3 +256,99 @@ def save_classification(conn: sqlite3.Connection, job_id: int, model: str,
             (int(c["keep"]), c["reason"], c["detected_experience"], c["category"],
              c["timing_tag"], c["fit"], c["resume_track"], model, now, job_id),
         )
+
+
+# ---------------------------------------------------------------------------
+# Companies (Phase 5)
+# ---------------------------------------------------------------------------
+
+def add_company(
+    conn: sqlite3.Connection, name: str, ats: str, slug: str, discovered_via: str,
+    website: str | None = None, match_confidence: str = "confirmed",
+) -> bool:
+    """Start tracking a company. Returns False if this board is already tracked."""
+    with conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO companies (name, ats, slug, website, discovered_via, match_confidence, added_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (name, ats, slug.lower(), website, discovered_via, match_confidence,
+             datetime.now(timezone.utc).isoformat()),
+        )
+    return cur.rowcount == 1
+
+
+def list_companies(conn: sqlite3.Connection, active_only: bool = False, ats: str | None = None) -> list[sqlite3.Row]:
+    sql, params = "SELECT * FROM companies WHERE 1=1", []
+    if active_only:
+        sql += " AND active = 1"
+    if ats:
+        sql += " AND ats = ?"
+        params.append(ats)
+    return conn.execute(sql + " ORDER BY ats, name", params).fetchall()
+
+
+def companies_due(conn: sqlite3.Connection, hours_between_checks: dict[str, float],
+                  force: bool = False) -> list[sqlite3.Row]:
+    """Active companies whose source is due for another check. YC pages are
+    checked less often than job-board APIs (see config.yaml fetch settings)."""
+    now = datetime.now(timezone.utc)
+    due = []
+    for company in list_companies(conn, active_only=True):
+        last = company["last_checked_at"]
+        hours = hours_between_checks.get(company["ats"], 1)
+        if force or not last or (now - datetime.fromisoformat(last)).total_seconds() >= hours * 3600 - 60:
+            due.append(company)
+    return due
+
+
+def mark_company_checked(conn: sqlite3.Connection, company_id: int, job_count: int) -> None:
+    with conn:
+        conn.execute(
+            """UPDATE companies SET last_checked_at = ?, last_job_count = ?,
+                   consecutive_failures = 0, last_error = NULL WHERE id = ?""",
+            (datetime.now(timezone.utc).isoformat(), job_count, company_id),
+        )
+
+
+def mark_company_failed(conn: sqlite3.Connection, company_id: int, error: str,
+                        not_found: bool, max_failures: int) -> bool:
+    """Record a failed check. A board that's been missing (404) several checks in
+    a row is switched off, so we stop asking for it. Network errors and timeouts
+    are usually temporary, so they're noted in last_error but don't count toward
+    that streak. Returns True if the company was switched off."""
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        if not not_found:
+            conn.execute("UPDATE companies SET last_checked_at = ?, last_error = ? WHERE id = ?",
+                         (now, error[:300], company_id))
+            return False
+        conn.execute(
+            """UPDATE companies SET last_checked_at = ?, last_error = ?,
+                   consecutive_failures = consecutive_failures + 1 WHERE id = ?""",
+            (now, error[:300], company_id),
+        )
+        cur = conn.execute(
+            "UPDATE companies SET active = 0 WHERE id = ? AND consecutive_failures >= ?",
+            (company_id, max_failures),
+        )
+        return cur.rowcount == 1
+
+
+def set_company_active(conn: sqlite3.Connection, ats: str, slug: str, active: bool) -> bool:
+    with conn:
+        cur = conn.execute("UPDATE companies SET active = ?, consecutive_failures = 0 WHERE ats = ? AND slug = ?",
+                           (int(active), ats, slug.lower()))
+    return cur.rowcount == 1
+
+
+def known_websites(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT website FROM companies WHERE website IS NOT NULL")}
+
+
+def known_urls(conn: sqlite3.Connection, company_id: int) -> frozenset[str]:
+    """Job URLs already stored for a company, so sources can skip re-fetching
+    details they already have (YC opens one page per job)."""
+    rows = conn.execute("SELECT url FROM jobs WHERE company_id = ?", (company_id,))
+    return frozenset(r[0] for r in rows)

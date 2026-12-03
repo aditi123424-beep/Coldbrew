@@ -1,8 +1,16 @@
 """Coldbrew command line.
 
 Usage:
-    python -m coldbrew.cli greenhouse <board_token> [--limit N]
-        fetch one board, save it, filter what's new, show what passed
+    python -m coldbrew.cli fetch [--force] [--source ats] [--company slug] [--limit N]
+        check every tracked company that's due, save new jobs, filter them
+    python -m coldbrew.cli companies list [--ats X] [--all]
+    python -m coldbrew.cli companies add <ats> <slug> [--name "Name"]
+    python -m coldbrew.cli companies disable|enable <ats> <slug>
+        see and manage the companies Coldbrew watches
+    python -m coldbrew.cli discover yc [--limit N] [--recheck]
+        free: find YC companies that are hiring and locate their job boards
+    python -m coldbrew.cli discover search [--force]
+        ~4 cents: today's web searches for new companies on the job boards
     python -m coldbrew.cli filter [--company X]
         re-check every stored job (run after editing config.yaml)
     python -m coldbrew.cli jobs [--status pass|review|reject] [--kept] [--company X] [--limit N]
@@ -11,30 +19,31 @@ Usage:
         ask Claude to judge and tag every pass/review job not yet classified
 
 Example:
-    python -m coldbrew.cli greenhouse anthropic --limit 20
+    python -m coldbrew.cli companies add greenhouse anthropic
+    python -m coldbrew.cli fetch
 """
 
 import argparse
 import os
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
 import httpx
 from dotenv import load_dotenv
-from pydantic import ValidationError
 from rich.console import Console
 from rich.progress import Progress
 from rich.table import Table
 
-from coldbrew import costs
+from coldbrew import costs, pipeline, sources
 from coldbrew.config import load_config
 from coldbrew.db import store
 from coldbrew.db.store import PROJECT_ROOT
 from coldbrew.filters import classifier, rules
 from coldbrew.models import Job
-from coldbrew.sources import greenhouse
+from coldbrew.discovery import probe, web_search, yc_probe
 
 console = Console()
 
@@ -80,78 +89,188 @@ def format_counts(counts: Counter) -> str:
             f"[red]{counts[rules.REJECT]} reject[/red]")
 
 
-def run_filter(conn, jobs: list[Job]) -> Counter:
-    """Evaluate jobs against the rules, save each verdict, return counts."""
+def cmd_fetch(force: bool, source: str | None, slug: str | None, limit: int | None, show: int) -> int:
     cfg = load_config()
-    counts: Counter = Counter()
-    verdicts = []
-    for job in jobs:
-        verdict = rules.evaluate(job, cfg)
-        job.filter_status, job.filter_reasons = verdict.status, verdict.reasons
-        verdicts.append((job.id, verdict.status, verdict.reasons))
-        counts[verdict.status] += 1
-    store.save_verdicts(conn, verdicts)
-    return counts
-
-
-def cmd_greenhouse(board_token: str, limit: int) -> int:
-    try:
-        raw_jobs = greenhouse.fetch_jobs(board_token)
-    except greenhouse.BoardNotFound as e:
-        console.print(f"[red]{e}[/red]. Check the slug in boards.greenhouse.io/<slug>.")
-        return 1
-    except httpx.HTTPStatusError as e:
-        console.print(f"[red]Greenhouse returned {e.response.status_code}[/red] for {e.request.url}")
-        return 1
-    except httpx.RequestError as e:
-        # Network problems: no internet, DNS failure, timeout.
-        console.print(f"[red]Couldn't reach Greenhouse:[/red] {e}")
-        return 1
-
-    # Normalize. One malformed job shouldn't sink the whole run, so we skip it,
-    # count it, and say so, rather than crash or silently drop it.
-    jobs: list[Job] = []
-    invalid = 0
-    for raw in raw_jobs:
-        try:
-            jobs.append(greenhouse.to_job(raw, board_token))
-        except (ValidationError, KeyError) as e:
-            invalid += 1
-            console.print(f"[yellow]Skipped job {raw.get('id', '?')}: {e}[/yellow]")
-
     conn = store.connect()
-    new_jobs, duplicates = store.save_jobs(conn, jobs)
+    due = store.companies_due(conn, cfg["fetch"]["hours_between_checks"], force=force or bool(slug))
+    due = [c for c in due if (not source or c["ats"] == source) and (not slug or c["slug"] == slug.lower())]
+    total = min(len(due), limit) if limit else len(due)
+    if not total:
+        tracked = len(store.list_companies(conn, active_only=True))
+        if not tracked:
+            console.print("No companies tracked yet. Try: python -m coldbrew.cli discover yc  "
+                          "(or companies add greenhouse anthropic)")
+        else:
+            console.print(f"All {tracked} companies were checked recently. Use --force to check again now.")
+        return 0
 
-    # Filter everything not yet checked: new jobs, plus older ones that just got
-    # their description filled in. Already-checked jobs keep their verdict.
-    to_check = store.list_jobs(conn, limit=None, company=board_token, unfiltered=True)
-    counts = run_filter(conn, to_check)
+    with Progress(console=console) as progress:
+        task = progress.add_task(f"Checking {total} companies", total=total)
+        summary = pipeline.fetch_all(conn, cfg, force, source, slug, limit,
+                                     on_progress=lambda: progress.advance(task))
 
-    store.log_run(conn, greenhouse.SOURCE, board_token, len(raw_jobs), len(new_jobs), duplicates,
-                  invalid, counts[rules.PASS], counts[rules.REVIEW], counts[rules.REJECT])
+    table = Table(title="Fetch results")
+    for col in ("Source", "Companies", "Jobs seen", "New", "Already had", "Invalid", "Gone (404)", "Errors"):
+        table.add_column(col, justify="right" if col != "Source" else "left")
+    for ats, s in sorted(summary.per_source.items()):
+        table.add_row(ats, str(s["companies"]), str(s["fetched"]), f"[green]{s['new']}[/green]",
+                      str(s["duplicates"]), str(s["invalid"]), str(s["not_found"]), str(s["errors"]))
+    console.print(table)
+    if summary.filtered:
+        console.print(f"Filtered {sum(summary.filtered.values())} new jobs: {format_counts(summary.filtered)}")
+    for label in summary.deactivated:
+        console.print(f"[yellow]Stopped tracking {label}: board gone {cfg['fetch']['max_failures']} checks in a row.[/yellow]")
+    if summary.errors:
+        console.print(f"[yellow]{len(summary.errors)} problems[/yellow] (first {min(5, len(summary.errors))}):")
+        for e in summary.errors[:5]:
+            console.print(f"  [dim]{e}[/dim]")
 
-    summary = f"[bold]{board_token}[/bold]: {len(raw_jobs)} fetched · [green]{len(new_jobs)} new[/green] · {duplicates} already seen"
-    if invalid:
-        summary += f" · [yellow]{invalid} invalid[/yellow]"
-    console.print(summary)
-
-    if to_check:
-        console.print(f"Filtered {len(to_check)}: {format_counts(counts)}")
-        keepers = [j for j in to_check if j.filter_status == rules.PASS]
-        if keepers:
-            print_jobs(keepers[:limit], f"Passed the rules (showing {min(limit, len(keepers))} of {len(keepers)})")
-        console.print("[dim]See the rest with: python -m coldbrew.cli jobs --status review  (or reject)[/dim]")
+    keepers = store.list_jobs(conn, limit=show, status=rules.PASS)
+    if summary.filtered[rules.PASS] and keepers:
+        print_jobs(keepers, f"Newest jobs that passed the rules (showing {len(keepers)})", show_reasons=False)
+    console.print("[dim]Next: python -m coldbrew.cli classify --dry-run[/dim]")
     return 0
 
+
+def cmd_companies_list(ats: str | None, show_all: bool) -> int:
+    conn = store.connect()
+    rows = store.list_companies(conn, active_only=not show_all, ats=ats)
+    if not rows:
+        console.print("No companies tracked yet. Try: python -m coldbrew.cli discover yc")
+        return 0
+    table = Table(title=f"Tracked companies: {len(rows)}")
+    for col in ("Name", "Board", "Slug", "Found via", "Match", "Jobs", "Last checked", "Status"):
+        table.add_column(col)
+    for r in rows:
+        status = "[green]active[/green]" if r["active"] else "[red]off[/red]"
+        if r["consecutive_failures"]:
+            status += f" [yellow]({r['consecutive_failures']}x not found)[/yellow]"
+        match = r["match_confidence"] if r["match_confidence"] == "confirmed" else f"[yellow]{r['match_confidence']}[/yellow]"
+        table.add_row(r["name"], r["ats"], r["slug"], r["discovered_via"], match,
+                      "-" if r["last_job_count"] is None else str(r["last_job_count"]),
+                      (r["last_checked_at"] or "never")[:16].replace("T", " "), status)
+    console.print(table)
+    by_ats = Counter(r["ats"] for r in rows)
+    console.print("[dim]" + " · ".join(f"{n} {a}" for a, n in sorted(by_ats.items())) + "[/dim]")
+    return 0
+
+
+def cmd_companies_add(ats: str, slug: str, name: str | None) -> int:
+    slug = slug.lower()
+    conn = store.connect()
+    if ats == "yc":
+        hit_name = None  # YC pages aren't probed; the fetch will tell us if it's wrong
+    else:
+        # Check the board before tracking it, so a typo doesn't sit there failing.
+        try:
+            hit = probe.probe(ats, slug, raise_errors=True)
+        except httpx.HTTPStatusError as e:
+            console.print(f"[red]Couldn't check {ats}/{slug}: the board answered {e.response.status_code}[/red] "
+                          f"({'rate-limited, try again in a while' if e.response.status_code == 429 else 'try again later'}).")
+            return 1
+        except httpx.HTTPError as e:
+            console.print(f"[red]Couldn't reach {ats}:[/red] {e}")
+            return 1
+        if not hit:
+            console.print(f"[red]No {ats} board with open jobs at '{slug}'.[/red] "
+                          f"Check the slug in the company's job-board URL.")
+            return 1
+        hit_name = hit.board_name
+        console.print(f"Found {hit.job_count} open jobs on {ats}/{slug}.")
+    final_name = name or hit_name or slug.replace("-", " ").title()
+    if store.add_company(conn, final_name, ats, slug, "manual"):
+        console.print(f"[green]Now tracking {final_name}[/green] ({ats}/{slug}). Run: python -m coldbrew.cli fetch")
+    else:
+        store.set_company_active(conn, ats, slug, True)
+        console.print(f"Already tracking {ats}/{slug} (made sure it's switched on).")
+    return 0
+
+
+def cmd_companies_toggle(ats: str, slug: str, active: bool) -> int:
+    conn = store.connect()
+    if not store.set_company_active(conn, ats, slug.lower(), active):
+        console.print(f"[red]Not tracking {ats}/{slug}.[/red] See: python -m coldbrew.cli companies list --all")
+        return 1
+    console.print(f"{ats}/{slug} switched {'on' if active else 'off'}.")
+    return 0
+
+
+def cmd_discover_yc(limit: int | None, recheck: bool) -> int:
+    cfg = load_config()
+    conn = store.connect()
+    console.print("Downloading YC's list of hiring companies...")
+    with Progress(console=console) as progress:
+        task = progress.add_task("Looking for job boards", total=None)
+
+        def tick():
+            progress.advance(task)
+
+        counts = yc_probe.discover(conn, cfg, recheck=recheck, limit=limit, on_progress=tick)
+    console.print(
+        f"Checked {counts['checked']} companies ({counts['already_tracked']} already tracked): "
+        f"[green]{counts['on_job_board']} on Ashby/Greenhouse/Lever[/green] · "
+        f"{counts['yc_page_only']} via their YC job page"
+    )
+    if counts["left_for_later"]:
+        console.print(f"[dim]{counts['left_for_later']} more not checked yet (--limit). Run again to continue.[/dim]")
+    store.log_run(conn, "discover_yc", "yc-oss", counts["checked"], counts["on_job_board"] + counts["yc_page_only"], 0, 0)
+    console.print("[dim]Slug guesses marked 'probable' are worth a glance: companies list --ats ashby[/dim]")
+    console.print("[dim]Next: python -m coldbrew.cli fetch[/dim]")
+    return 0
+
+
+def cmd_discover_search(force: bool) -> int:
+    cfg = load_config()
+    conn = store.connect()
+    today = datetime.now(timezone.utc).date().isoformat()
+    ran_today = conn.execute(
+        "SELECT COUNT(*) FROM runs WHERE source = 'discover_search' AND started_at >= ?", (today,)
+    ).fetchone()[0]
+    if ran_today and not force:
+        console.print("Already searched today (each day has a fixed set of searches). Use --force to run again.")
+        return 0
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        console.print("[red]No ANTHROPIC_API_KEY found.[/red] Put your key in .env (see .env.example).")
+        return 1
+
+    d = cfg["discovery"]["web_search"]
+    cap = cfg["costs"]["monthly_cap_usd"]
+    spent = costs.month_to_date_usd(conn)
+    if spent >= cap:
+        console.print(f"[red]Monthly cap reached (${spent:.2f} of ${cap:.2f}).[/red] Not searching.")
+        return 1
+    for keyword, ats in web_search.plan_queries(cfg):
+        console.print(f"  [dim]searching {ats} for \"{keyword}\"[/dim]")
+
+    try:
+        counts = web_search.discover(conn, cfg, anthropic.Anthropic())
+    except anthropic.AuthenticationError:
+        console.print("[red]Anthropic rejected the API key.[/red] Check ANTHROPIC_API_KEY in .env.")
+        return 1
+
+    usage = classifier.Usage(input_tokens=counts["input_tokens"], output_tokens=counts["output_tokens"])
+    run_cost = costs.cost_usd(usage, d["model"], cfg) + costs.web_search_usd(counts["searches"], cfg)
+    store.log_run(conn, "discover_search", "web_search", counts["urls"], counts["new_companies"], counts["already_tracked"], 0,
+                  input_tokens=counts["input_tokens"], output_tokens=counts["output_tokens"], cost_usd=run_cost)
+
+    console.print(
+        f"{counts['searches']} searches · {counts['urls']} job links · "
+        f"[green]{counts['new_companies']} new companies[/green] · {counts['already_tracked']} already tracked · "
+        f"{counts['no_open_jobs']} with no open jobs"
+    )
+    for e in counts["errors"]:
+        console.print(f"  [yellow]{e}[/yellow]")
+    console.print(f"Cost: [bold]${run_cost:.4f}[/bold] · this month ${costs.month_to_date_usd(conn):.3f} of ${cap:.2f}")
+    return 0
 
 def cmd_filter(company: str | None) -> int:
     conn = store.connect()
     jobs = store.list_jobs(conn, limit=None, company=company)
     if not jobs:
-        console.print("No jobs stored yet. Try: python -m coldbrew.cli greenhouse anthropic")
+        console.print("No jobs stored yet. Try: python -m coldbrew.cli fetch")
         return 0
     before = Counter(j.filter_status for j in jobs)
-    counts = run_filter(conn, jobs)
+    counts = pipeline.run_filter(conn, jobs)
     console.print(f"Re-checked {len(jobs)} jobs: {format_counts(counts)}")
     changed = sum(abs(counts[s] - before[s]) for s in (rules.PASS, rules.REVIEW, rules.REJECT)) // 2
     if before[None] == 0:
@@ -290,16 +409,42 @@ def cmd_classify(dry_run: bool, limit: int | None, yes: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="coldbrew")
     sub = parser.add_subparsers(dest="command", required=True)
+    boards = sorted(sources.SOURCES)
 
-    gh = sub.add_parser("greenhouse", help="Fetch one Greenhouse board, save, filter, show passes")
-    gh.add_argument("board_token", help="Company slug, e.g. 'anthropic'")
-    gh.add_argument("--limit", type=int, default=25, help="Max rows to print (default 25)")
+    fe = sub.add_parser("fetch", help="Check tracked companies that are due, save and filter new jobs")
+    fe.add_argument("--force", action="store_true", help="Check every company now, even if checked recently")
+    fe.add_argument("--source", choices=boards, help="Only companies on this board")
+    fe.add_argument("--company", help="Only this slug (always checked, recently or not)")
+    fe.add_argument("--limit", type=int, help="Check at most this many companies")
+    fe.add_argument("--show", type=int, default=15, help="Passing jobs to print afterwards (default 15)")
+
+    co = sub.add_parser("companies", help="See and manage tracked companies")
+    co_sub = co.add_subparsers(dest="action", required=True)
+    cl_ = co_sub.add_parser("list", help="Show tracked companies")
+    cl_.add_argument("--ats", choices=boards, help="Only this board")
+    cl_.add_argument("--all", action="store_true", help="Include switched-off companies")
+    ca = co_sub.add_parser("add", help="Track a company by its job-board slug")
+    ca.add_argument("ats", choices=boards)
+    ca.add_argument("slug", help="From the board URL, e.g. jobs.ashbyhq.com/<slug>")
+    ca.add_argument("--name", help="Display name (default: what the board says)")
+    for action in ("disable", "enable"):
+        t = co_sub.add_parser(action, help=f"{action.title()} a tracked company")
+        t.add_argument("ats", choices=boards)
+        t.add_argument("slug")
+
+    di = sub.add_parser("discover", help="Find new companies to track")
+    di_sub = di.add_subparsers(dest="method", required=True)
+    dy = di_sub.add_parser("yc", help="Free: YC companies that are hiring")
+    dy.add_argument("--limit", type=int, help="Only check this many new companies")
+    dy.add_argument("--recheck", action="store_true", help="Re-check companies already tracked")
+    ds = di_sub.add_parser("search", help="A few cents: today's web searches on the job boards")
+    ds.add_argument("--force", action="store_true", help="Search again even if already run today")
 
     fl = sub.add_parser("filter", help="Re-check stored jobs against config.yaml")
-    fl.add_argument("--company", help="Only this company (board token)")
+    fl.add_argument("--company", help="Only this company name")
 
     jb = sub.add_parser("jobs", help="Show jobs stored in the database")
-    jb.add_argument("--company", help="Only this company (board token)")
+    jb.add_argument("--company", help="Only this company name")
     jb.add_argument("--status", choices=[rules.PASS, rules.REVIEW, rules.REJECT], help="Only this verdict")
     jb.add_argument("--kept", action="store_true", help="Only jobs Claude said to keep, with tags")
     jb.add_argument("--limit", type=int, default=25, help="Max rows to print (default 25)")
@@ -314,8 +459,16 @@ def main() -> int:
     load_dotenv(PROJECT_ROOT / ".env")
 
     args = parser.parse_args()
-    if args.command == "greenhouse":
-        return cmd_greenhouse(args.board_token, args.limit)
+    if args.command == "fetch":
+        return cmd_fetch(args.force, args.source, args.company, args.limit, args.show)
+    if args.command == "companies":
+        if args.action == "list":
+            return cmd_companies_list(args.ats, args.all)
+        if args.action == "add":
+            return cmd_companies_add(args.ats, args.slug, args.name)
+        return cmd_companies_toggle(args.ats, args.slug, args.action == "enable")
+    if args.command == "discover":
+        return cmd_discover_yc(args.limit, args.recheck) if args.method == "yc" else cmd_discover_search(args.force)
     if args.command == "filter":
         return cmd_filter(args.company)
     if args.command == "jobs":

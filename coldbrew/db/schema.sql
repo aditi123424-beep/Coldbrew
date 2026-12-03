@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     url            TEXT NOT NULL UNIQUE,     -- dedupe rule 1: same URL = same job
     dedupe_key     TEXT NOT NULL UNIQUE,     -- dedupe rule 2: same company+title+location
     posted_at      TEXT,                     -- when the company posted it (may be unknown)
+    posted_approx  INTEGER NOT NULL DEFAULT 0, -- 1 if the source only gives fuzzy dates (YC)
+    company_id     INTEGER,                  -- which row in companies it came from
     description    TEXT,
     first_seen_at  TEXT NOT NULL,            -- when Coldbrew first found it
     last_seen_at   TEXT NOT NULL,            -- last run that still saw it (spots closed jobs later)
@@ -51,4 +53,24 @@ CREATE TABLE IF NOT EXISTS runs (
     input_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL NOT NULL DEFAULT 0
+);
+
+-- Companies we watch (Phase 5). Job board APIs only work if you know a
+-- company's slug on that board, so this table is Coldbrew's list of
+-- "where to look". It grows as discovery finds more companies.
+CREATE TABLE IF NOT EXISTS companies (
+    id                    INTEGER PRIMARY KEY,
+    name                  TEXT NOT NULL,      -- display name, also used in jobs.company
+    ats                   TEXT NOT NULL,      -- greenhouse / lever / ashby / workable / yc
+    slug                  TEXT NOT NULL,      -- the company's id on that board
+    website               TEXT,
+    discovered_via        TEXT NOT NULL,      -- manual / migrated / yc_probe / web_search
+    match_confidence      TEXT NOT NULL DEFAULT 'confirmed', -- confirmed / probable (slug guessed)
+    active                INTEGER NOT NULL DEFAULT 1,        -- 0 = stop checking
+    added_at              TEXT NOT NULL,
+    last_checked_at       TEXT,
+    last_job_count        INTEGER,
+    consecutive_failures  INTEGER NOT NULL DEFAULT 0,
+    last_error            TEXT,
+    UNIQUE (ats, slug)                        -- never track the same board twice
 );

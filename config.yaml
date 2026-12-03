@@ -281,6 +281,7 @@ classifier:
 costs:
   # Warn when this calendar month's Claude spend passes this (USD).
   monthly_cap_usd: 5.00
+  web_search_per_1000: 10.00   # USD, Claude web search tool (checked 2026-12-03)
   # USD per million tokens, from Anthropic's pricing page (checked 2026-12-03).
   # Cache writes cost 1.25x input; cache reads 0.1x input.
   prices_per_million:
@@ -289,3 +290,53 @@ costs:
       output: 0.50
       cache_write: 0.125
       cache_read: 0.01
+
+# ---------------------------------------------------------------------------
+# Phase 5: sources and company discovery
+# ---------------------------------------------------------------------------
+
+fetch:
+  concurrency: 8             # companies checked at once, across all sources
+  # Per-source limits on top of that. Workable rate-limits quickly, so it
+  # gets one at a time; YC pages are web pages, so we go easy on them too.
+  max_concurrent_per_source:
+    workable: 1
+    yc: 2
+  # How often each source is re-checked by `fetch` (hours). YC dates are
+  # day-level anyway, and there are ~1,000 YC pages, so once a day is plenty.
+  hours_between_checks:
+    greenhouse: 1
+    lever: 1
+    ashby: 1
+    workable: 2
+    yc: 24
+  # A board that returns "not found" this many runs in a row is switched off.
+  max_failures: 3
+
+discovery:
+  yc:
+    # yc-oss "regions" labels. A company is probed if it lists any of these.
+    regions:
+      - United States of America
+      - America / Canada
+      - Remote
+      - Fully Remote
+    probe_concurrency: 6
+  web_search:
+    model: claude-haiku-5-5
+    searches_per_day: 4      # $10 per 1,000 searches -> 4/day is about $1.20/month
+    boards: [ashby, greenhouse, lever, workable]
+    # Rotated with the boards above, a few pairs per day.
+    keywords:
+      - growth associate
+      - marketing coordinator
+      - marketing associate
+      - product marketing associate
+      - sales development representative
+      - account executive new grad
+      - customer success associate
+      - operations associate
+      - business operations analyst
+      - strategy and operations associate
+      - office coordinator
+      - early career program

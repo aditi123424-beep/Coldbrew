@@ -20,6 +20,8 @@ class Job(BaseModel):
     location: str = ""
     url: str                  # direct link to the application page
     posted_at: datetime | None = None
+    posted_approx: bool = False  # True when the source only gives fuzzy dates ("7 days")
+    company_id: int | None = None
     description: str | None = None  # plain text (HTML already stripped)
     filter_status: str | None = None          # pass / review / reject
     filter_reasons: list[str] = []

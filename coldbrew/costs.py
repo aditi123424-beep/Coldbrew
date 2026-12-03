@@ -21,6 +21,10 @@ def cost_usd(usage: Usage, model: str, cfg: dict) -> float:
     ) / 1_000_000
 
 
+def web_search_usd(searches: int, cfg: dict) -> float:
+    return searches * cfg["costs"]["web_search_per_1000"] / 1000
+
+
 def estimate_usd(prompt_chars: list[int], system_chars: int, model: str, cfg: dict,
                  output_tokens_each: int = 400) -> float:
     """Rough pre-run estimate. ~4 characters per token is a common rule of thumb
