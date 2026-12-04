@@ -19,9 +19,12 @@ name: Coldbrew
 on:
   schedule:
     # minute hour day-of-month month day-of-week, in New York time.
-    # :17 rather than :00 because GitHub is busiest (and slowest to start
+    # :23 rather than :00 because GitHub is busiest (and slowest to start
     # scheduled runs) at the top of each hour.
-    - cron: "17 8,13,18 * * *"
+    # GitHub registers a schedule when a commit changes this line on the
+    # default branch. If scheduled runs ever stop appearing, changing the
+    # minute and pushing re-activates them.
+    - cron: "23 8,13,18 * * *"
       timezone: "America/New_York"
   workflow_dispatch: {}   # adds a "Run workflow" button for running it by hand
 
