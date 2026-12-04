@@ -8,12 +8,13 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+import anthropic
 import httpx
 
-from coldbrew import sources
+from coldbrew import costs, sources
 from coldbrew.config import load_config
 from coldbrew.db import store
-from coldbrew.filters import rules
+from coldbrew.filters import classifier, rules
 from coldbrew.models import Job
 
 
@@ -108,4 +109,79 @@ def fetch_all(conn, cfg: dict, force: bool = False, source: str | None = None,
 
     for ats, s in summary.per_source.items():
         store.log_run(conn, ats, "fetch", s["fetched"], s["new"], s["duplicates"], s["invalid"])
+    return summary
+
+
+# --- Classifying (shared by `classify` and the scheduled `run`) --------------
+
+
+@dataclass
+class ClassifySummary:
+    attempted: int = 0
+    counts: Counter = field(default_factory=Counter)     # kept / dropped / error
+    usage: "classifier.Usage" = None
+    cost_usd: float = 0.0
+    left_for_budget: int = 0     # jobs not sent because the monthly budget ran out
+    errors: list[str] = field(default_factory=list)
+
+
+def affordable(jobs: list[Job], budget_usd: float, cfg: dict, system_chars: int) -> int:
+    """How many of these jobs (in order) fit in the budget, by the same rough
+    estimate `classify --dry-run` shows. Estimates can be a little off, so this
+    is a guard rail, not an exact meter."""
+    model = cfg["classifier"]["model"]
+    chars: list[int] = []
+    for i, job in enumerate(jobs):
+        chars.append(len(classifier.build_user_message(job)))
+        if costs.estimate_usd(chars, system_chars, model, cfg) > budget_usd:
+            return i
+    return len(jobs)
+
+
+def classify_pending(conn, cfg: dict, client, jobs: list[Job], budget_usd: float | None = None,
+                     on_progress=None) -> ClassifySummary:
+    """Ask Claude about each job, several at once. With budget_usd set (the
+    scheduled runs), only as many jobs as the budget covers are sent; the rest
+    wait for next month or a higher cap. Raises AuthenticationError on a bad key."""
+    model = cfg["classifier"]["model"]
+    schema = classifier.build_schema(cfg)
+    system_prompt = classifier.build_system_prompt(cfg)
+    summary = ClassifySummary(usage=classifier.Usage())
+    if budget_usd is not None:
+        fit = affordable(jobs, budget_usd, cfg, len(system_prompt))
+        summary.left_for_budget = len(jobs) - fit
+        jobs = jobs[:fit]
+    summary.attempted = len(jobs)
+    if not jobs:
+        return summary
+
+    # Only the API calls run in parallel threads; every database write happens
+    # here in the main thread, because a SQLite connection shouldn't be shared.
+    with ThreadPoolExecutor(max_workers=cfg["classifier"]["concurrency"]) as pool:
+        futures = [pool.submit(classifier.classify_job, client, job, cfg, schema, system_prompt) for job in jobs]
+        try:
+            for future in as_completed(futures):
+                result = future.result()
+                summary.usage += result.usage
+                store.save_classification(conn, result.job_id, model, result.classification, result.error)
+                if result.error:
+                    summary.counts["error"] += 1
+                    summary.errors.append(f"Job {result.job_id}: {result.error}")
+                else:
+                    summary.counts["kept" if result.classification["keep"] else "dropped"] += 1
+                if on_progress:
+                    on_progress()
+        except anthropic.AuthenticationError:
+            for f in futures:   # a bad key fails every job; don't send the rest
+                f.cancel()
+            raise
+
+    u = summary.usage
+    summary.cost_usd = costs.cost_usd(u, model, cfg)
+    store.log_run(
+        conn, "classify", model, fetched=len(jobs), new=0, duplicates=0, invalid=summary.counts["error"],
+        passed=summary.counts["kept"], rejected=summary.counts["dropped"],
+        input_tokens=u.input_tokens + u.cache_write_tokens + u.cache_read_tokens,
+        output_tokens=u.output_tokens, cost_usd=summary.cost_usd,
+    )
     return summary

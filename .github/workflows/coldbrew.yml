@@ -1,0 +1,109 @@
+# Coldbrew's scheduled run, on GitHub's computers.
+#
+# Every run starts on a brand-new machine with nothing on it, so each run:
+#   1. downloads the code and installs the Python libraries
+#   2. loads the database from the `data` branch (a single compressed file)
+#   3. runs `python -m coldbrew.cli run` (fetch, classify, digest, sheet, tidy)
+#   4. saves the database back to the `data` branch
+#
+# Secrets (repository Settings -> Secrets and variables -> Actions):
+#   ANTHROPIC_API_KEY  your Claude key
+#   GOOGLE_TOKEN_JSON  the contents of token.json from `auth google`
+#   DIGEST_TO          your email address
+#   SHEET_ID           your tracker spreadsheet's id (optional)
+#
+# Docs: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+
+name: Coldbrew
+
+on:
+  schedule:
+    # minute hour day-of-month month day-of-week, in New York time.
+    # :17 rather than :00 because GitHub is busiest (and slowest to start
+    # scheduled runs) at the top of each hour.
+    - cron: "17 8,13,18 * * *"
+      timezone: "America/New_York"
+  workflow_dispatch: {}   # adds a "Run workflow" button for running it by hand
+
+# Never two runs at once: both would load the same database, and the second
+# to save would wipe out the first one's work. A run that's due while another
+# is going waits for it instead of cancelling it.
+concurrency:
+  group: coldbrew
+  cancel-in-progress: false
+
+# The built-in GITHUB_TOKEN may read the code and push the `data` branch. Nothing else.
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45   # a stuck run stops here instead of eating the monthly minutes
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip          # reuse downloaded libraries between runs (faster)
+
+      - name: Install libraries
+        run: pip install -r requirements.txt
+
+      - name: Load the database from the data branch
+        run: |
+          # ls-remote exits with 2 when the branch doesn't exist (first run ever),
+          # and with another code if something actually went wrong. We must not
+          # confuse the two: starting "fresh" after a network error would then
+          # save an empty database over all your data.
+          set +e
+          git ls-remote --exit-code --heads origin data > /dev/null
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "No data branch yet: this is the first run, starting a new database."
+          elif [ "$status" -eq 0 ]; then
+            git fetch --depth=1 origin data
+            git show FETCH_HEAD:coldbrew.db.gz > coldbrew.db.gz
+            python -m coldbrew.cli db unpack coldbrew.db.gz   # also checks the file isn't corrupt
+          else
+            echo "Couldn't reach the data branch (exit $status). Stopping without touching anything."
+            exit 1
+          fi
+          echo "DB_READY=true" >> "$GITHUB_ENV"
+
+      - name: Run Coldbrew
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DIGEST_TO: ${{ secrets.DIGEST_TO }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+        run: |
+          # Recreate token.json from the secret. printf (not echo) writes it exactly.
+          if [ -n "$GOOGLE_TOKEN_JSON" ]; then printf '%s' "$GOOGLE_TOKEN_JSON" > token.json; fi
+          python -m coldbrew.cli run
+
+      - name: Save the database to the data branch
+        # Save even if a step above failed, so a Gmail hiccup doesn't throw
+        # away the jobs this run fetched. But only if the database loaded
+        # properly in the first place.
+        if: always() && env.DB_READY == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -m coldbrew.cli db pack "$RUNNER_TEMP/coldbrew.db.gz"
+          # Build a one-commit branch in a separate folder and force-push it, so
+          # the branch never piles up history: the repository stays small.
+          cd "$(mktemp -d)"
+          git init -q -b data
+          cp "$RUNNER_TEMP/coldbrew.db.gz" .
+          git add coldbrew.db.gz
+          git -c user.name="coldbrew-bot" -c user.email="coldbrew-bot@users.noreply.github.com" \
+            commit -q -m "Database after run ${GITHUB_RUN_NUMBER}"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+          echo "Saved $(du -h coldbrew.db.gz | cut -f1) to the data branch."
+
+      - name: Remove the Google token from this machine
+        if: always()
+        run: rm -f token.json

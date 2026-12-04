@@ -50,6 +50,8 @@ ADDED_COLUMNS = {
         # Phase 7
         "status": "TEXT", "status_changed_at": "TEXT", "applied_at": "TEXT", "notes": "TEXT",
         "sheet_status": "TEXT", "sheet_notes": "TEXT",
+        # Phase 8
+        "pruned_at": "TEXT",
     },
     "runs": {
         # Phase 3
@@ -60,6 +62,8 @@ ADDED_COLUMNS = {
         "input_tokens": "INTEGER NOT NULL DEFAULT 0",
         "output_tokens": "INTEGER NOT NULL DEFAULT 0",
         "cost_usd": "REAL NOT NULL DEFAULT 0",
+        # Phase 8
+        "duration_s": "REAL NOT NULL DEFAULT 0",
     },
 }
 
@@ -150,13 +154,15 @@ def save_jobs(conn: sqlite3.Connection, jobs: list[Job]) -> tuple[list[Job], int
                 # COALESCE keeps the existing description if there is one, and
                 # fills it in if it's missing (jobs saved before Phase 3 have none).
                 # A newly added description means the job needs filtering again.
+                # Pruned jobs (pruned_at set) stay as they are: we emptied their
+                # description on purpose, so we don't take it back.
                 conn.execute(
                     """
                     UPDATE jobs SET
                         last_seen_at = ?,
-                        filter_status = CASE WHEN description IS NULL AND ? IS NOT NULL
+                        filter_status = CASE WHEN description IS NULL AND ? IS NOT NULL AND pruned_at IS NULL
                                              THEN NULL ELSE filter_status END,
-                        description = COALESCE(description, ?)
+                        description = CASE WHEN pruned_at IS NULL THEN COALESCE(description, ?) END
                     WHERE url = ? OR dedupe_key = ?
                     """,
                     (now, job.description, job.description, job.url, key),
@@ -171,17 +177,17 @@ def log_run(
     conn: sqlite3.Connection, source: str, target: str,
     fetched: int, new: int, duplicates: int, invalid: int,
     passed: int = 0, review: int = 0, rejected: int = 0,
-    input_tokens: int = 0, output_tokens: int = 0, cost_usd: float = 0.0,
+    input_tokens: int = 0, output_tokens: int = 0, cost_usd: float = 0.0, duration_s: float = 0.0,
 ) -> None:
     with conn:
         conn.execute(
             """
             INSERT INTO runs (started_at, source, target, fetched, new, duplicates, invalid,
-                              passed, review, rejected, input_tokens, output_tokens, cost_usd)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              passed, review, rejected, input_tokens, output_tokens, cost_usd, duration_s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (datetime.now(timezone.utc).isoformat(), source, target, fetched, new, duplicates,
-             invalid, passed, review, rejected, input_tokens, output_tokens, cost_usd),
+             invalid, passed, review, rejected, input_tokens, output_tokens, cost_usd, duration_s),
         )
 
 
@@ -438,3 +444,26 @@ def mark_synced(conn: sqlite3.Connection, synced: list[tuple[int, str, str]]) ->
     with conn:
         conn.executemany("UPDATE jobs SET sheet_status = ?, sheet_notes = ? WHERE id = ?",
                          [(status, notes, job_id) for job_id, status, notes in synced])
+
+
+# --- Housekeeping (Phase 8) -------------------------------------------------
+
+
+def prune(conn: sqlite3.Connection, days: int) -> int:
+    """Empty the descriptions of jobs you'll never see: rejected by the rules or
+    dropped by Claude, and found more than `days` ago. Their title, link and
+    dedupe key stay, so they're still recognised (and skipped) if seen again.
+    Descriptions are most of the database's size. Returns how many were pruned."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with conn:
+        cur = conn.execute(
+            """UPDATE jobs SET description = NULL, pruned_at = ?
+               WHERE description IS NOT NULL AND first_seen_at < ?
+                 AND (filter_status = 'reject' OR ai_keep = 0)
+                 AND digested_at IS NULL AND status IS NULL   -- never anything you've seen or tracked""",
+            (datetime.now(timezone.utc).isoformat(), cutoff),
+        )
+    # Emptied space isn't given back to the disk until VACUUM rebuilds the file.
+    # (VACUUM can't run inside a transaction, hence outside the `with` block.)
+    conn.execute("VACUUM")
+    return cur.rowcount

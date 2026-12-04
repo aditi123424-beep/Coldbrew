@@ -13,3 +13,7 @@ __pycache__/
 
 # Digest preview
 digest_preview.html
+
+# Database moving between laptop and cloud
+*.db.gz
+*.db.bak

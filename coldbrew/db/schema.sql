@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     -- What Coldbrew last wrote to / read from the Google Sheet. Comparing the
     -- sheet and the database against these tells us which side you changed.
     sheet_status   TEXT,                     -- NULL = not in the sheet yet
-    sheet_notes    TEXT
+    sheet_notes    TEXT,
+    pruned_at      TEXT                      -- description emptied by housekeeping (Phase 8)
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs (posted_at);
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS runs (
     -- passed = kept, rejected = dropped, invalid = errors.
     input_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
+    duration_s  REAL NOT NULL DEFAULT 0,      -- how long a scheduled `run` took (Phase 8)
     cost_usd      REAL NOT NULL DEFAULT 0
 );
 

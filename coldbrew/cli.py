@@ -27,6 +27,10 @@ Usage:
         your pipeline: counts per status and recent applications
     python -m coldbrew.cli sheets setup | sync
         create your Google Sheet tracker, or sync it both ways now
+    python -m coldbrew.cli run
+        the whole routine, unattended (what GitHub Actions runs)
+    python -m coldbrew.cli db pull
+        download the cloud copy of the database to this laptop
 
 Example:
     python -m coldbrew.cli companies add greenhouse anthropic
@@ -35,10 +39,14 @@ Example:
 
 import argparse
 import os
+import subprocess
 import sys
+import time
 import webbrowser
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
@@ -50,7 +58,7 @@ from rich.table import Table
 
 from coldbrew import costs, gmail, google_auth, pipeline, sheets, sources
 from coldbrew.config import load_config
-from coldbrew.db import store
+from coldbrew.db import archive, store
 from coldbrew.db.store import PROJECT_ROOT
 from coldbrew.digest.builder import build_digest
 from coldbrew.filters import classifier, rules
@@ -371,41 +379,17 @@ def cmd_classify(dry_run: bool, limit: int | None, yes: bool) -> int:
             console.print("Cancelled.")
             return 0
 
-    client = anthropic.Anthropic()
-    total_usage = classifier.Usage()
-    counts: Counter = Counter()
-
-    # Send several jobs at once. Only the API calls run in parallel threads;
-    # every database write happens here in the main thread, because a SQLite
-    # connection shouldn't be shared between threads.
-    with ThreadPoolExecutor(max_workers=cfg["classifier"]["concurrency"]) as pool, Progress(console=console) as progress:
+    with Progress(console=console) as progress:
         task = progress.add_task("Classifying", total=len(jobs))
-        futures = [pool.submit(classifier.classify_job, client, job, cfg, schema, system_prompt) for job in jobs]
         try:
-            for future in as_completed(futures):
-                result = future.result()
-                total_usage += result.usage
-                store.save_classification(conn, result.job_id, model, result.classification, result.error)
-                if result.error:
-                    counts["error"] += 1
-                    progress.console.print(f"[yellow]Job {result.job_id}: {result.error}[/yellow]")
-                else:
-                    counts["kept" if result.classification["keep"] else "dropped"] += 1
-                progress.advance(task)
+            result = pipeline.classify_pending(conn, cfg, anthropic.Anthropic(), jobs,
+                                               on_progress=lambda: progress.advance(task))
         except anthropic.AuthenticationError:
-            # A bad key fails every job; stop instead of sending the rest.
-            for f in futures:
-                f.cancel()
             console.print("[red]Anthropic rejected the API key.[/red] Check ANTHROPIC_API_KEY in .env.")
             return 1
-
-    run_cost = costs.cost_usd(total_usage, model, cfg)
-    store.log_run(
-        conn, "classify", model, fetched=len(jobs), new=0, duplicates=0, invalid=counts["error"],
-        passed=counts["kept"], rejected=counts["dropped"],
-        input_tokens=total_usage.input_tokens + total_usage.cache_write_tokens + total_usage.cache_read_tokens,
-        output_tokens=total_usage.output_tokens, cost_usd=run_cost,
-    )
+    for line in result.errors:
+        console.print(f"[yellow]{line}[/yellow]")
+    counts, total_usage, run_cost = result.counts, result.usage, result.cost_usd
 
     console.print(
         f"Classified {len(jobs)}: [green]{counts['kept']} kept[/green] · "
@@ -426,7 +410,8 @@ GOOGLE_SETUP = """[bold]One-time Google setup[/bold] (about 10 minutes):
   1. https://console.cloud.google.com -> create a project (any name, e.g. Coldbrew)
   2. APIs & Services -> Library -> enable "Gmail API" and "Google Sheets API"
   3. Google Auth platform -> Branding: app name Coldbrew, your email as support contact
-     Audience: user type External, then add your own Gmail address under Test users
+     Audience: choose Personal if offered (sign-ins don't expire weekly, needed for
+     scheduled runs). Otherwise External, and add your own Gmail under Test users.
   4. Clients -> Create client -> Application type: Desktop app -> Create -> Download JSON
   5. Save that file as credentials.json in {root}
   6. Run this command again."""
@@ -450,7 +435,7 @@ def cmd_auth_google() -> int:
     return 0
 
 
-def cmd_digest(send: bool) -> int:
+def cmd_digest(send: bool, sync: bool = True) -> int:
     cfg = load_config()
     conn = store.connect()
     digest = build_digest(conn, cfg)
@@ -490,7 +475,7 @@ def cmd_digest(send: bool) -> int:
     store.log_run(conn, "digest", "gmail", fetched=count, new=count, duplicates=0, invalid=0)
     console.print(f"[green]Sent to {to}[/green] (Gmail id {message_id}). {count} jobs marked as emailed.")
 
-    if cfg["sheets"]["sync_after_digest"] and os.environ.get("SHEET_ID", "").strip():
+    if sync and cfg["sheets"]["sync_after_digest"] and os.environ.get("SHEET_ID", "").strip():
         # The email already went out, so a sync problem is a warning, not a failure.
         if run_sheet_sync(conn, cfg) != 0:
             console.print("[yellow]The digest was sent; only the sheet sync failed. Retry with: sheets sync[/yellow]")
@@ -509,7 +494,10 @@ def cmd_mark(job_id: int, status: str, note: str | None) -> int:
     console.print(f"#{job_id} [bold]{job.title}[/bold] at {job.company}: [green]{status}[/green]"
                   + (f" (applied {job.applied_at})" if job.applied_at else "")
                   + (f"\n  [dim]Notes: {job.notes}[/dim]" if job.notes else ""))
-    if os.environ.get("SHEET_ID", "").strip():
+    if load_config()["run"]["cloud"]:
+        console.print("[yellow]Note: GitHub holds the main copy of your data, so this local change will be "
+                      "overwritten by the next cloud run. Change the Status column in your sheet instead.[/yellow]")
+    elif os.environ.get("SHEET_ID", "").strip():
         console.print("[dim]Your sheet picks this up at the next sync (after a digest, or: sheets sync).[/dim]")
     return 0
 
@@ -582,6 +570,122 @@ def cmd_sheets(action: str) -> int:
     return 0
 
 
+# --- Unattended runs (Phase 8) ----------------------------------------------
+
+
+def classify_within_budget() -> int:
+    """`classify` for when nobody's there to answer "Continue?": never spend
+    past the monthly cap. Whatever doesn't fit waits (and the run says so)."""
+    cfg = load_config()
+    conn = store.connect()
+    jobs = store.list_jobs(conn, limit=None, to_classify=True)
+    if not jobs:
+        console.print("Nothing new to classify.")
+        return 0
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        console.print("[red]No ANTHROPIC_API_KEY.[/red]")
+        return 1
+    cap = cfg["costs"]["monthly_cap_usd"]
+    budget = max(cap - costs.month_to_date_usd(conn), 0)
+    try:
+        result = pipeline.classify_pending(conn, cfg, anthropic.Anthropic(), jobs, budget_usd=budget)
+    except anthropic.AuthenticationError:
+        console.print("[red]Anthropic rejected the API key.[/red]")
+        return 1
+    console.print(f"Classified {result.attempted}: {result.counts['kept']} kept · {result.counts['dropped']} dropped"
+                  + (f" · {result.counts['error']} errors" if result.counts["error"] else "")
+                  + f" · ${result.cost_usd:.4f}")
+    if result.left_for_budget:
+        # Not a failure: the cap is doing its job. But you should know.
+        console.print(f"[yellow]{result.left_for_budget} jobs not classified: this month's ${cap:.2f} cap is reached. "
+                      "Raise costs.monthly_cap_usd in config.yaml to include them.[/yellow]")
+    return 0
+
+
+def first_run_today(conn, tz: str) -> bool:
+    """True if no scheduled run has happened yet today (your date, not UTC's)."""
+    start = datetime.now(ZoneInfo(tz)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return not conn.execute("SELECT 1 FROM runs WHERE source = 'run' AND started_at >= ? LIMIT 1",
+                            (start.astimezone(timezone.utc).isoformat(),)).fetchone()
+
+
+def cmd_run() -> int:
+    """The whole routine. Each step runs even if an earlier one failed (a
+    Gmail hiccup shouldn't stop job fetching), and the run reports failure at
+    the end so GitHub emails you."""
+    cfg = load_config()
+    conn = store.connect()
+    started = time.monotonic()
+    morning = first_run_today(conn, cfg["run"]["timezone"])
+    has_sheet = bool(os.environ.get("SHEET_ID", "").strip())
+
+    steps = [
+        ("Discover: YC companies", morning, lambda: cmd_discover_yc(None, False)),
+        ("Discover: web search", morning and bool(os.environ.get("ANTHROPIC_API_KEY")), lambda: cmd_discover_search(False)),
+        ("Fetch jobs", True, lambda: cmd_fetch(False, None, None, None, 0)),
+        ("Classify (within budget)", True, classify_within_budget),
+        ("Send digest", True, lambda: cmd_digest(send=True, sync=False)),
+        ("Sync sheet", has_sheet, lambda: run_sheet_sync(store.connect(), cfg)),
+        ("Tidy database", True, lambda: console.print(
+            f"Pruned {store.prune(store.connect(), cfg['housekeeping']['prune_after_days'])} old descriptions.") or 0),
+    ]
+    results = []
+    for name, wanted, step in steps:
+        if not wanted:
+            results.append((name, "skipped"))
+            continue
+        console.rule(name)
+        try:
+            ok = step() == 0
+        except Exception as e:  # one broken step mustn't stop the others
+            console.print(f"[red]{type(e).__name__}: {e}[/red]")
+            ok = False
+        results.append((name, "ok" if ok else "FAILED"))
+
+    duration = time.monotonic() - started
+    store.log_run(conn, "run", "morning" if morning else "routine", 0, 0, 0,
+                  sum(r == "FAILED" for _, r in results), duration_s=duration)
+    console.rule("Summary")
+    for name, outcome in results:
+        style = {"ok": "green", "FAILED": "red"}.get(outcome, "dim")
+        console.print(f"  [{style}]{outcome:>7}[/]  {name}")
+    console.print(f"[dim]Took {duration / 60:.1f} min · this month ${costs.month_to_date_usd(conn):.2f} "
+                  f"of ${cfg['costs']['monthly_cap_usd']:.2f}[/dim]")
+    return 1 if any(r == "FAILED" for _, r in results) else 0
+
+
+def cmd_db(action: str, path: str | None) -> int:
+    """pack/unpack are for the GitHub workflow; pull is for you."""
+    db_path = store.DEFAULT_DB_PATH
+    if action == "pack":
+        archive.pack(db_path, Path(path))
+        return 0
+    if action == "unpack":
+        archive.unpack(Path(path), db_path)
+        return 0
+
+    # pull: fetch the `data` branch and unpack its database over the local one.
+    fetched = subprocess.run(["git", "fetch", "--depth=1", "origin", "data"], cwd=PROJECT_ROOT,
+                             capture_output=True, text=True)
+    if fetched.returncode != 0:
+        console.print(f"[red]Couldn't fetch the data branch:[/red] {fetched.stderr.strip()}")
+        return 1
+    blob = subprocess.run(["git", "show", "FETCH_HEAD:coldbrew.db.gz"], cwd=PROJECT_ROOT, capture_output=True)
+    if blob.returncode != 0:
+        console.print("[red]The data branch has no coldbrew.db.gz yet.[/red]")
+        return 1
+    archive_path = PROJECT_ROOT / "coldbrew.db.gz"
+    archive_path.write_bytes(blob.stdout)
+    if db_path.exists():
+        backup = db_path.with_suffix(".db.bak")
+        db_path.replace(backup)
+        console.print(f"[dim]Your previous local database is saved as {backup.name}.[/dim]")
+    archive.unpack(archive_path, db_path)
+    archive_path.unlink()
+    console.print("[green]Downloaded the cloud database.[/green] Look around freely; changes stay on this laptop.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="coldbrew")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -643,6 +747,12 @@ def main() -> int:
     sh = sub.add_parser("sheets", help="Your Google Sheet tracker")
     sh.add_argument("action", choices=["setup", "sync"])
 
+    sub.add_parser("run", help="The whole routine, unattended (what GitHub Actions runs)")
+
+    db = sub.add_parser("db", help="Move the database: pull (from the cloud), or pack/unpack (used by the workflow)")
+    db.add_argument("action", choices=["pull", "pack", "unpack"])
+    db.add_argument("path", nargs="?", default="coldbrew.db.gz", help="archive file for pack/unpack")
+
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
     dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
 
@@ -675,6 +785,10 @@ def main() -> int:
         return cmd_tracker()
     if args.command == "sheets":
         return cmd_sheets(args.action)
+    if args.command == "run":
+        return cmd_run()
+    if args.command == "db":
+        return cmd_db(args.action, args.path)
     if args.command == "digest":
         return cmd_digest(args.send)
     return 1

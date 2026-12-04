@@ -354,3 +354,16 @@ digest:
 sheets:
   title: Coldbrew Job Tracker   # name of the spreadsheet `sheets setup` creates
   sync_after_digest: true       # update the sheet right after each `digest --send`
+
+housekeeping:
+  # Rejected/dropped jobs lose their full description after this many days
+  # (title, link and dedupe info stay). Keeps the database small.
+  prune_after_days: 14
+
+run:
+  # `coldbrew run` (what GitHub Actions calls). The first run of each day in
+  # this time zone also checks YC pages for new companies and runs web search.
+  timezone: America/New_York
+  # Set to true once GitHub Actions holds the main copy of your data (Phase 8
+  # setup). Then `mark` warns you that local changes get overwritten.
+  cloud: false
