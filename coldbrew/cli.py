@@ -29,6 +29,12 @@ Usage:
         create your Google Sheet tracker, or sync it both ways now
     python -m coldbrew.cli signals [--dry-run] [--no-x] [--force] [--list]
         hiring signals: funding news (free) + today's X searches (~2 cents)
+    python -m coldbrew.cli draft job|signal <#> [--again]
+        research the company and draft a cold email for you to approve (~10-60 cents)
+    python -m coldbrew.cli drafts
+        outreach drafts you approved or threw away
+    python -m coldbrew.cli auth google-drafts
+        one-time, separate Google sign-in that lets Coldbrew create Gmail drafts
     python -m coldbrew.cli run
         the whole routine, unattended (what GitHub Actions runs)
     python -m coldbrew.cli db pull | push
@@ -67,6 +73,8 @@ from coldbrew.digest.builder import build_digest
 from coldbrew.filters import classifier, rules
 from coldbrew.models import Job, Signal
 from coldbrew.discovery import probe, web_search, yc_probe
+# coldbrew.outreach (Phase 10) is imported inside the draft commands: it needs
+# the Agent SDK, which only your Mac installs (requirements-outreach.txt).
 from coldbrew.sources import x_search
 
 console = Console()
@@ -309,6 +317,7 @@ def signal_who(signal: Signal) -> str:
 
 def print_signals(signals: list[Signal], title: str, show_dropped: bool = True) -> None:
     table = Table(title=title, show_lines=False)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
     table.add_column("", width=2)
     table.add_column("When", no_wrap=True)
     table.add_column("Company")
@@ -323,7 +332,7 @@ def print_signals(signals: list[Signal], title: str, show_dropped: bool = True) 
         what = (" · ".join(x for x in (sig.stage if sig.stage not in ("none", "unknown") else None, sig.amount) if x)
                 if sig.kind == "funding" else (sig.role or "hiring post"))
         who = signal_who(sig)
-        table.add_row(mark, format_age((now - when).total_seconds() / 3600 if when else None),
+        table.add_row(str(sig.id or ""), mark, format_age((now - when).total_seconds() / 3600 if when else None),
                       sig.company or "[dim]?[/dim]", what + (f"\n[dim]{who}[/dim]" if who else ""),
                       f"{sig.headline[:90]}\n[dim]{sig.reason or ''}[/dim]")
     console.print(table)
@@ -527,6 +536,23 @@ def cmd_auth_google() -> int:
     return 0
 
 
+def cmd_auth_google_drafts() -> int:
+    if not google_auth.CREDENTIALS_PATH.exists():
+        console.print(GOOGLE_SETUP.format(root=PROJECT_ROOT))
+        return 1
+    console.print("Opening your browser for the drafts sign-in (permission: create Gmail drafts)...")
+    console.print("[dim]Google will warn that the app isn't verified and that this permission is sensitive: "
+                  "that's your own app. Click Advanced, then Go to ColdBrew, and allow it.[/dim]")
+    try:
+        google_auth.sign_in(google_auth.DRAFT_SCOPES, google_auth.DRAFTS_TOKEN_PATH)
+    except google_auth.GoogleNotReady as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    console.print(f"[green]Signed in.[/green] Saved {google_auth.DRAFTS_TOKEN_PATH.name} (git-ignored, stays on "
+                  "this Mac). Coldbrew uses it only to create drafts, never to send.")
+    return 0
+
+
 def cmd_digest(send: bool, sync: bool = True) -> int:
     cfg = load_config()
     conn = store.connect()
@@ -665,6 +691,175 @@ def cmd_sheets(action: str) -> int:
 
 
 # --- Unattended runs (Phase 8) ----------------------------------------------
+
+
+def print_brief(brief, result) -> None:
+    table = Table(title=f"What Coldbrew found about {brief.company}", show_lines=True)
+    table.add_column("", width=10, style="dim")
+    table.add_column("Fact")
+    table.add_column("Source", style="dim", overflow="fold")
+    for f in brief.facts:
+        table.add_row(f.kind, f.fact + (f" [dim]({f.date})[/dim]" if f.date else "") + f'\n[dim]"{f.evidence}"[/dim]',
+                      f.source_url)
+    console.print(table)
+    for f, why in brief.removed:
+        console.print(f"  [yellow]removed:[/yellow] {f.fact} [dim]({why})[/dim]")
+    if brief.contact:
+        c = brief.contact
+        console.print(f"Write to: [bold]{c.name}[/bold], {c.role}"
+                      + (f" · {c.email}" if c.email else " · [dim]no published email: add it in Gmail[/dim]")
+                      + f"\n  [dim]{c.source_url}[/dim]")
+    else:
+        console.print("Write to: [yellow]no person found on the pages read[/yellow]")
+    if brief.contact_note:
+        console.print(f"  [yellow]{brief.contact_note}[/yellow]")
+    console.print(f"[dim]Not found: {brief.not_found}[/dim]")
+    console.print(f"[dim]{len(result.searches)} searches · {len(result.pages) - 1} pages read · "
+                  f"{result.turns} turns · ${result.cost_usd:.3f}[/dim]")
+
+
+def print_draft(draft, profile, warnings: list[str]) -> None:
+    from coldbrew.outreach import writer
+    console.rule("Draft")
+    console.print(f"[bold]Subject:[/bold] {draft.subject}\n")
+    console.print(writer.full_text(draft, profile), markup=False, highlight=False)
+    for w in warnings:
+        console.print(f"  [yellow]check: {w}[/yellow]")
+    console.rule()
+
+
+def load_lead(conn, kind: str, lead_id: int):
+    from coldbrew.outreach import research
+    if kind == "job":
+        job = store.get_job(conn, lead_id)
+        return research.Lead.from_job(job) if job else None
+    signal = store.get_signal(conn, lead_id)
+    return research.Lead.from_signal(signal) if signal else None
+
+
+def cmd_draft(kind: str, lead_id: int, again: bool = False, ask=input) -> int:
+    """Research -> brief -> draft -> YOUR decision. The approval step is the
+    point: nothing reaches Gmail until you type a, and even then it's a draft."""
+    # A person has to be here to approve, so never run where nobody can answer
+    # (a scheduled run, a pipe). Tests pass their own `ask`.
+    if ask is input and not sys.stdin.isatty():
+        console.print("[red]draft needs you at the keyboard to approve; it can't run unattended.[/red]")
+        return 1
+    try:
+        from coldbrew.outreach import profile as outreach_profile, research, writer
+    except ImportError:
+        console.print("[red]The research agent isn't installed.[/red] Run: pip install -r requirements-outreach.txt")
+        return 1
+    cfg = load_config()
+    conn = store.connect()
+    lead = load_lead(conn, kind, lead_id)
+    if lead is None:
+        console.print(f"[red]No {kind} #{lead_id}.[/red] Find numbers with `jobs --kept` or `signals --list`.")
+        return 1
+    previous = store.drafts_for_lead(conn, kind, lead_id)
+    if previous and not again:
+        last = previous[-1]
+        console.print(f"Already drafted for this {kind} ({last['status']}, {last['created_at'][:10]}): "
+                      f"{last['subject']}\nUse --again to research and draft it again.")
+        return 0
+    try:
+        profile = outreach_profile.load_profile()
+    except outreach_profile.ProfileMissing as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        console.print("[red]No ANTHROPIC_API_KEY found.[/red] Put your key in .env (see .env.example).")
+        return 1
+    cap = cfg["costs"]["monthly_cap_usd"]
+    left = cap - costs.month_to_date_usd(conn)
+    if left < cfg["outreach"]["research"]["max_budget_usd"]:
+        console.print(f"[red]Not enough left under this month's ${cap:.2f} cap for a draft.[/red]")
+        return 1
+
+    started = time.monotonic()
+    console.print(f"Researching [bold]{lead.company or lead.title}[/bold] (the agent decides what to look up)...")
+    result = research.research(lead, cfg, on_step=lambda step: console.print(f"  [dim]{step}[/dim]"))
+    spent = result.cost_usd
+
+    def log(note: str) -> None:
+        store.log_run(conn, "draft", f"{kind} {lead_id} {note}", 0, 0, 0, 0,
+                      cost_usd=spent, duration_s=time.monotonic() - started)
+
+    if result.error:
+        console.print(f"[red]Research didn't finish: {result.error}.[/red] (${spent:.3f})")
+        log("failed")
+        return 1
+    brief = result.brief
+    print_brief(brief, result)
+    if not brief.facts:
+        console.print("[yellow]No fact passed the check, so there's nothing true to write from. Stopping.[/yellow]")
+        log("no facts")
+        return 1
+
+    client = anthropic.Anthropic()
+    draft, feedback = None, None
+    while True:
+        new, usage, error = writer.write_draft(client, lead, brief, profile, cfg, previous=draft, feedback=feedback)
+        spent += costs.cost_usd(usage, cfg["outreach"]["writer"]["model"], cfg)
+        if error:
+            console.print(f"[red]{error}[/red]")
+            if draft is None:
+                log("failed")
+                return 1
+        else:
+            draft = new
+        warnings = writer.check_draft(draft, brief, profile, cfg["outreach"]["max_words"])
+        print_draft(draft, profile, warnings)
+        choice = ask("[a]pprove → Gmail draft · [r]evise · [d]iscard: ").strip().lower()[:1]
+        if choice == "r":
+            feedback = ask("What should change? ").strip()
+            if feedback:
+                continue
+            choice = ask("[a]pprove · [d]iscard: ").strip().lower()[:1]
+        if choice in ("a", "d"):
+            break
+        console.print("[dim]Type a, r or d.[/dim]")
+        feedback = None
+
+    to = brief.contact.email if brief.contact else None
+    gmail_id = None
+    if choice == "a":
+        message = gmail.build_draft(to, draft.subject, writer.full_html(draft, profile),
+                                    writer.full_text(draft, profile))
+        try:
+            gmail_id = gmail.create_draft(message)
+        except google_auth.GoogleNotReady as e:
+            console.print(f"[red]{e}[/red] The draft is saved in Coldbrew; run `draft {kind} {lead_id} --again` after.")
+            choice = "d"
+    status = "approved" if choice == "a" else "discarded"
+    store.save_draft(conn, kind, lead_id, brief.company, to, draft.subject, writer.full_text(draft, profile),
+                     brief.to_json(), status, gmail_id, spent)
+    log(status)
+    if status == "approved":
+        console.print(f"[green]Saved to your Gmail Drafts.[/green] Coldbrew never sends: open Gmail, "
+                      f"check it, {'add the address, ' if not to else ''}and send it yourself "
+                      f"(Tuesday to Thursday, 8-9am their time, works best).")
+    else:
+        console.print("Discarded. Nothing went to Gmail.")
+    console.print(f"Cost: [bold]${spent:.3f}[/bold]")
+    return 0
+
+
+def cmd_drafts() -> int:
+    rows = store.list_drafts(store.connect())
+    if not rows:
+        console.print("No drafts yet. Start one with: python -m coldbrew.cli draft job <#>")
+        return 0
+    table = Table(title="Outreach drafts")
+    for col in ("#", "Date", "For", "Company", "Subject", "To", "Status", "Cost"):
+        table.add_column(col)
+    for r in rows:
+        table.add_row(str(r["id"]), r["created_at"][:10], f"{r['lead_kind']} {r['lead_id']}", r["company"] or "",
+                      r["subject"], r["to_email"] or "[dim]-[/dim]",
+                      "[green]in Gmail[/green]" if r["status"] == "approved" else "[dim]discarded[/dim]",
+                      f"${r['cost_usd']:.2f}")
+    console.print(table)
+    return 0
 
 
 def classify_within_budget() -> int:
@@ -864,7 +1059,8 @@ def main() -> int:
     cl.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
 
     au = sub.add_parser("auth", help="Sign in to Google (Gmail + your tracker sheet)")
-    au.add_argument("service", choices=["google", "gmail"], help="both do the same: one Google sign-in")
+    au.add_argument("service", choices=["google", "gmail", "google-drafts"],
+                    help="google/gmail: the main sign-in. google-drafts: the separate one for outreach drafts")
 
     mk = sub.add_parser("mark", help="Record what you did with a job")
     mk.add_argument("job_id", type=int, help="the job's # (in the digest and in `jobs`)")
@@ -888,6 +1084,12 @@ def main() -> int:
     sg.add_argument("--no-x", action="store_true", help="Read the news feeds only (free apart from Claude reading them)")
     sg.add_argument("--force", action="store_true", help="Search X again even if it was searched today")
     sg.add_argument("--list", action="store_true", help="Show recent kept signals; no fetching")
+
+    dr = sub.add_parser("draft", help="Research a company and draft a cold email for your approval")
+    dr.add_argument("kind", choices=["job", "signal"])
+    dr.add_argument("lead_id", type=int, help="the # from `jobs` or `signals --list`")
+    dr.add_argument("--again", action="store_true", help="Draft again even if this one was drafted before")
+    sub.add_parser("drafts", help="Outreach drafts you approved or threw away")
 
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
     dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
@@ -914,7 +1116,11 @@ def main() -> int:
     if args.command == "classify":
         return cmd_classify(args.dry_run, args.limit, args.yes)
     if args.command == "auth":
-        return cmd_auth_google()
+        return cmd_auth_google_drafts() if args.service == "google-drafts" else cmd_auth_google()
+    if args.command == "draft":
+        return cmd_draft(args.kind, args.lead_id, args.again)
+    if args.command == "drafts":
+        return cmd_drafts()
     if args.command == "mark":
         return cmd_mark(args.job_id, args.status, args.note)
     if args.command == "tracker":

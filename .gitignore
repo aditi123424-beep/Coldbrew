@@ -23,3 +23,7 @@ digest_preview.html
 # Any stray copy of Google credentials, whatever macOS names it
 **/credentials*.json
 **/client_secret*.json
+
+# Phase 10: your personal outreach details, and the separate drafts-only sign-in
+profile.yaml
+token_drafts.json

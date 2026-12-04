@@ -1,0 +1,5 @@
+# Phase 10 only: the research agent, used on your Mac (`draft`), never in the
+# scheduled cloud runs. Kept separate because the Agent SDK bundles a ~400 MB
+# program that every GitHub run would otherwise download for nothing.
+#   pip install -r requirements.txt -r requirements-outreach.txt
+claude-agent-sdk==0.2.190

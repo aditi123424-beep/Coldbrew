@@ -112,3 +112,20 @@ CREATE TABLE IF NOT EXISTS signals (
     ai_model      TEXT,
     digested_at   TEXT                       -- when it went out in a digest
 );
+
+-- Phase 10: outreach drafts you approved or threw away. Coldbrew never sends
+-- them; an approved one is saved to your Gmail Drafts folder.
+CREATE TABLE IF NOT EXISTS drafts (
+    id              INTEGER PRIMARY KEY,
+    lead_kind       TEXT NOT NULL,             -- job / signal
+    lead_id         INTEGER NOT NULL,
+    company         TEXT,
+    to_email        TEXT,                      -- only an address found published on a page
+    subject         TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    brief_json      TEXT NOT NULL,             -- the checked facts the draft was written from
+    status          TEXT NOT NULL,             -- approved / discarded
+    gmail_draft_id  TEXT,
+    cost_usd        REAL NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);

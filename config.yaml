@@ -294,6 +294,11 @@ costs:
       output: 0.50
       cache_write: 0.125
       cache_read: 0.01
+    claude-sonnet-5-5:          # Phase 10 writes outreach drafts with Sonnet
+      input: 2.00
+      output: 10.00
+      cache_write: 2.50
+      cache_read: 0.10
 
 # ---------------------------------------------------------------------------
 # Phase 5: sources and company discovery
@@ -411,3 +416,20 @@ run:
   # Set to true once GitHub Actions holds the main copy of your data (Phase 8
   # setup). Then `mark` warns you that local changes get overwritten.
   cloud: true
+
+# ---------------------------------------------------------------------------
+# Phase 10: research agent + outreach drafts (run by hand: `draft job|signal N`)
+# ---------------------------------------------------------------------------
+
+outreach:
+  research:
+    model: claude-sonnet-5-5   # the agent decides what to look up, so it gets a stronger model
+    effort: medium
+    max_turns: 25              # one turn = one round of Claude asking for tools
+    max_budget_usd: 0.60       # the run stops if its estimated cost passes this
+    max_pages: 8               # pages the agent may read with read_page
+    page_chars: 20000          # each page is cut to this many characters
+  writer:
+    model: claude-sonnet-5-5
+    max_tokens: 2000
+  max_words: 200               # drafts longer than this get a warning

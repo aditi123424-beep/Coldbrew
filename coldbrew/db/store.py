@@ -523,3 +523,35 @@ def list_signals(conn: sqlite3.Connection, kept_only: bool = True, limit: int = 
     rows = conn.execute(
         f"SELECT * FROM signals {where} ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?", (limit,))
     return [Signal.model_validate(dict(row)) for row in rows]
+
+
+# --- Phase 10: outreach drafts -------------------------------------------------
+
+def get_signal(conn: sqlite3.Connection, signal_id: int) -> Signal | None:
+    row = conn.execute("SELECT * FROM signals WHERE id = ?", (signal_id,)).fetchone()
+    return Signal.model_validate(dict(row)) if row else None
+
+
+def save_draft(conn: sqlite3.Connection, lead_kind: str, lead_id: int, company: str | None,
+               to_email: str | None, subject: str, body: str, brief_json: str, status: str,
+               gmail_draft_id: str | None, cost_usd: float) -> int:
+    with conn:
+        cur = conn.execute(
+            """
+            INSERT INTO drafts (lead_kind, lead_id, company, to_email, subject, body, brief_json,
+                                status, gmail_draft_id, cost_usd, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (lead_kind, lead_id, company, to_email, subject, body, brief_json, status,
+             gmail_draft_id, cost_usd, datetime.now(timezone.utc).isoformat()),
+        )
+    return cur.lastrowid
+
+
+def drafts_for_lead(conn: sqlite3.Connection, lead_kind: str, lead_id: int) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM drafts WHERE lead_kind = ? AND lead_id = ? ORDER BY id",
+                        (lead_kind, lead_id)).fetchall()
+
+
+def list_drafts(conn: sqlite3.Connection, limit: int = 20) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
