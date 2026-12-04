@@ -366,4 +366,4 @@ run:
   timezone: America/New_York
   # Set to true once GitHub Actions holds the main copy of your data (Phase 8
   # setup). Then `mark` warns you that local changes get overwritten.
-  cloud: false
+  cloud: true
