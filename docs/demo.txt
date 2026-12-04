@@ -1,0 +1,55 @@
+# The demo GIF's script: real `draft` runs on Pure (2026-12-04), replayed and
+# trimmed to fit the screen. No phone number or email appears in it.
+# Render with:  python scripts/make_demo_gif.py
+#
+#   $ text        typed at the prompt
+#   ?q|answer     a question, then the answer typed after it
+#   ~ 1.5         pause this many seconds
+#   {dim} {green} {yellow} {bold} {accent}   colour for the whole line
+#   anything else appears as output, one line at a time
+$ python -m coldbrew.cli draft signal 11
+Researching {bold}Pure{/} (the agent decides what to look up)...
+~ 0.6
+{dim}  search: Pure precious metals marketplace raises $12.5 million founder
+~ 0.5
+{dim}  read:   techcrunch.com/2026/12/01/pure-raises-13-million-to-build-a-modern-market...
+~ 0.5
+{dim}  read:   a16z.com/announcement/investing-in-pure/
+~ 0.5
+{dim}  read:   ycombinator.com/launches/JDS-pure-marketplace-for-gold-silver-coins-bars
+~ 0.8
+
+{bold}What Coldbrew found about Pure
+ milestone  Pure raised $12.5 million to build an online market for precious metals
+{dim}            "Pure raises $12.5 million to build a modern market for precious metals"
+ milestone  a16z announced it is leading Pure's Series A (Dec 1, 2026)
+ product    An order-book marketplace for gold and silver; premiums cut to 3-5%
+ product    Partnered with the US Mint to secure a vault at the Las Vegas airport
+Write to: {bold}Trey Benedict{/}, co-founder · email published on the YC launch page
+{dim}every fact's quote found on a page the agent read · 6 turns · $0.09
+~ 1.6
+
+{accent}──────────────────────────────── Draft ────────────────────────────────
+{bold}Subject: Congrats on Pure's $12.5M raise
+Hi Trey,
+I'm Aditi, and I'm currently doing an MS in Information Technology Project
+Management at NYU.
+I'm an NYC-based tech and fashion creator. I've spent about 3 years in luxury
+jewelry and fashion, and I've made content for brands like Google and Adore Me.
+Most recently, I ran a pricing launch at an AI startup across Product Hunt,
+Crunchbase and Instagram.
+Congratulations on raising $12.5 million in your a16z-led Series A to build a
+modern market for precious metals.
+I really admire how Pure's order-book-style marketplace for gold and silver cut
+premiums to 3-5%, down from 10-30%.
+I'm looking for a role in growth, content and GTM starting in the new year, and
+I would love to explore an opportunity to work together to help Pure reach more
+buyers and sellers of gold and silver as you scale.
+My work is here: www.aditinyc.netlify.app
+{accent}─────────────────────────────────────────────────────────────────────────
+~ 1.2
+?[a]pprove → Gmail draft · [r]evise · [d]iscard: |a
+~ 0.4
+{green}Saved to your Gmail Drafts.{/} Coldbrew never sends: open Gmail, check it, and send it yourself.
+Cost: {bold}$0.10
+~ 3

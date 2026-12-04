@@ -48,15 +48,31 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # A new copy made from the template starts its schedule straight away,
+      # before its owner has added any secrets. Skip quietly until they have,
+      # instead of failing (and emailing them) three times a day.
+      - name: Check this copy is set up
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::notice::Not set up yet: add the ANTHROPIC_API_KEY secret (see the README). Skipping this run."
+          else
+            echo "SET_UP=true" >> "$GITHUB_ENV"
+          fi
+
       - uses: actions/setup-python@v7
+        if: env.SET_UP == 'true'
         with:
           python-version: "3.14"
           cache: pip          # reuse downloaded libraries between runs (faster)
 
       - name: Install libraries
+        if: env.SET_UP == 'true'
         run: pip install -r requirements.txt
 
       - name: Load the database from the data branch
+        if: env.SET_UP == 'true'
         run: |
           # ls-remote exits with 2 when the branch doesn't exist (first run ever),
           # and with another code if something actually went wrong. We must not
@@ -79,6 +95,7 @@ jobs:
           echo "DB_READY=true" >> "$GITHUB_ENV"
 
       - name: Run Coldbrew
+        if: env.SET_UP == 'true'
         env:
           # Print each line as it happens. Without this Python holds output
           # back on GitHub's machines, and the log looks empty until the end.

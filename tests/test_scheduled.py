@@ -139,6 +139,10 @@ def test_workflow_file():
     assert wf["concurrency"] == {"group": "coldbrew", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write"}
     steps = wf["jobs"]["run"]["steps"]
+    # A copy without secrets skips every real step instead of failing.
+    for step in steps[2:]:
+        if step.get("name", "").startswith(("Install", "Load", "Run")) or step.get("uses", "").startswith("actions/setup-python"):
+            assert step["if"] == "env.SET_UP == 'true'", step
     save_step = next(s for s in steps if s.get("name", "").startswith("Save"))
     assert "DB_READY" in save_step["if"]          # never save over data we failed to load
     run_step = next(s for s in steps if s.get("name") == "Run Coldbrew")

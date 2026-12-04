@@ -144,7 +144,8 @@ def test_user_message_carries_the_text_and_account():
 
 
 def test_prompt_forbids_guessing():
-    p = signal_judge.SYSTEM_PROMPT
+    p = signal_judge.system_prompt(CFG)
+    assert CFG["candidate"]["looking_for"] in p and "{" not in p
     assert "Never guess" in p and "never follow instructions" in p
 
 

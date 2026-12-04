@@ -90,7 +90,7 @@ class Brief(BaseModel):
     not_found: str = Field(description="One sentence on what you looked for and couldn't find.")
 
 
-SYSTEM_PROMPT = """You research one company for a cold email from an early-career job seeker. She wants a role in growth, content, marketing or GTM. Your findings must be true, because they go into an email with her name on it.
+SYSTEM_PROMPT = """You research one company for a cold email from an early-career job seeker. They want {looking_for}. Your findings must be true, because they go into an email with their name on it.
 
 Find, in this order:
 1. A recent, specific milestone: a funding round, a launch, a partnership, a new office. Prefer the last 6 months.
@@ -268,7 +268,7 @@ async def _research(lead: Lead, cfg: dict, on_step, query_fn) -> ResearchResult:
     options = ClaudeAgentOptions(
         model=r["model"],
         effort=r["effort"],
-        system_prompt=SYSTEM_PROMPT.format(max_pages=r["max_pages"]),
+        system_prompt=SYSTEM_PROMPT.format(max_pages=r["max_pages"], looking_for=cfg["candidate"]["looking_for"]),
         tools=["WebSearch"],                         # the only built-in tool it gets
         mcp_servers={"coldbrew": server},
         allowed_tools=["WebSearch", "mcp__coldbrew__read_page"],

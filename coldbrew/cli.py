@@ -35,6 +35,8 @@ Usage:
         outreach drafts you approved or threw away
     python -m coldbrew.cli auth google-drafts
         one-time, separate Google sign-in that lets Coldbrew create Gmail drafts
+    python -m coldbrew.cli setup
+        first thing in a new copy: answer questions, and it writes your settings
     python -m coldbrew.cli run
         the whole routine, unattended (what GitHub Actions runs)
     python -m coldbrew.cli db pull | push
@@ -862,6 +864,39 @@ def cmd_drafts() -> int:
     return 0
 
 
+NEXT_STEPS = """
+[bold]Next steps[/bold] (the README has the details):
+  1. Check it works:  python -m coldbrew.cli fetch   then   python -m coldbrew.cli classify
+  2. Google (digest email + tracker sheet): put credentials.json in this folder, then
+       python -m coldbrew.cli auth google      and      python -m coldbrew.cli sheets setup
+  3. Run it in the cloud: add 4 secrets to your GitHub copy (ANTHROPIC_API_KEY,
+     GOOGLE_TOKEN_JSON, DIGEST_TO, SHEET_ID), then  python -m coldbrew.cli db push
+  4. Outreach drafts (optional):  pip install -r requirements-outreach.txt
+       python -m coldbrew.cli auth google-drafts      then      python -m coldbrew.cli draft job <#>
+"""
+
+
+def cmd_setup(ask=None, ask_secret=None) -> int:
+    from getpass import getpass
+    from coldbrew import setup_wizard
+
+    def default_ask(question: str, default: str) -> str:
+        shown = f" [dim]({default})[/dim]" if default else ""
+        return console.input(f"{question}{shown}: ").strip() or default
+
+    console.print("Coldbrew setup. Press Enter to keep the value in brackets.\n")
+    try:
+        setup_wizard.run(ask or default_ask, ask_secret or getpass, console.print)
+    except setup_wizard.SetupError as e:
+        console.print(f"[red]{e}[/red] Nothing was changed.")
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        console.print("\nStopped. Nothing was changed.")
+        return 1
+    console.print(NEXT_STEPS)
+    return 0
+
+
 def classify_within_budget() -> int:
     """`classify` for when nobody's there to answer "Continue?": never spend
     past the monthly cap. Whatever doesn't fit waits (and the run says so)."""
@@ -1090,6 +1125,7 @@ def main() -> int:
     dr.add_argument("lead_id", type=int, help="the # from `jobs` or `signals --list`")
     dr.add_argument("--again", action="store_true", help="Draft again even if this one was drafted before")
     sub.add_parser("drafts", help="Outreach drafts you approved or threw away")
+    sub.add_parser("setup", help="First thing in a new copy: answer questions, and it writes your settings")
 
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
     dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
@@ -1121,6 +1157,8 @@ def main() -> int:
         return cmd_draft(args.kind, args.lead_id, args.again)
     if args.command == "drafts":
         return cmd_drafts()
+    if args.command == "setup":
+        return cmd_setup()
     if args.command == "mark":
         return cmd_mark(args.job_id, args.status, args.note)
     if args.command == "tracker":

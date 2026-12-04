@@ -7,6 +7,11 @@
 #     "CA", "US"), which must match exactly, so "us" in "join us" isn't "US".
 #   - A trailing "s" is allowed: "analyst" also matches "analysts".
 
+# Who the job search is for, in a phrase Claude reads when it judges hiring
+# signals and researches companies. `setup` asks for it.
+candidate:
+  looking_for: growth, marketing, sales/GTM, operations, product, customer success, associate/analyst, generalist and founder's-office roles
+
 experience:
   # Jobs requiring more than this many years are rejected. "3+ years" passes.
   max_years: 3
