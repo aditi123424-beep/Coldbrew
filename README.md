@@ -22,7 +22,7 @@ Three times a day, Coldbrew checks about 1,400 startup job boards and the fundin
 ## How it fits together
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Sources
         ATS["Job boards<br/>Greenhouse · Lever · Ashby<br/>Workable · YC"]
         NEWS["Funding news<br/>(RSS)"]
