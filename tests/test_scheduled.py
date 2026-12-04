@@ -138,4 +138,25 @@ def test_workflow_file():
     save_step = next(s for s in steps if s.get("name", "").startswith("Save"))
     assert "DB_READY" in save_step["if"]          # never save over data we failed to load
     run_step = next(s for s in steps if s.get("name") == "Run Coldbrew")
-    assert set(run_step["env"]) == {"ANTHROPIC_API_KEY", "DIGEST_TO", "SHEET_ID", "GOOGLE_TOKEN_JSON"}
+    secrets = {k for k, v in run_step["env"].items() if "secrets." in str(v)}
+    assert secrets == {"ANTHROPIC_API_KEY", "DIGEST_TO", "SHEET_ID", "GOOGLE_TOKEN_JSON"}
+    assert run_step["env"]["PYTHONUNBUFFERED"] == "1"   # live logs on GitHub
+
+
+def test_scheduled_classify_caps_jobs_per_run(conn, monkeypatch):
+    cfg = load_config()
+    cfg["classifier"]["run_max_jobs"] = 3
+    for n in range(5):
+        save(conn, n, filter_status="pass")
+    sent = []
+
+    def fake_classify(conn, cfg, client, jobs, budget_usd=None, on_progress=None):
+        sent.extend(jobs)
+        return pipeline.ClassifySummary(attempted=len(jobs))
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-real")
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(cli.store, "connect", lambda *a, **k: conn)
+    monkeypatch.setattr(pipeline, "classify_pending", fake_classify)
+    assert cli.classify_within_budget() == 0
+    assert len(sent) == 3   # the other 2 wait for the next run

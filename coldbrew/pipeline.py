@@ -4,6 +4,7 @@ Kept out of cli.py so the scheduled runs in Phase 8 can call the same code.
 """
 
 import threading
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ class FetchSummary:
     filtered: Counter = field(default_factory=Counter)
     errors: list[str] = field(default_factory=list)
     deactivated: list[str] = field(default_factory=list)
+    left_for_later: int = 0   # not checked because the time limit ran out; first in line next run
 
 
 def run_filter(conn, jobs: list[Job]) -> Counter:
@@ -41,8 +43,13 @@ def run_filter(conn, jobs: list[Job]) -> Counter:
 
 
 def fetch_all(conn, cfg: dict, force: bool = False, source: str | None = None,
-              slug: str | None = None, limit: int | None = None, on_progress=None) -> FetchSummary:
+              slug: str | None = None, limit: int | None = None, on_progress=None,
+              time_limit_s: float | None = None) -> FetchSummary:
+    """With time_limit_s set (the scheduled runs), no new company is started
+    once the time is up, so classifying and the digest always get their turn.
+    Companies already being fetched finish normally; the rest stay due."""
     f = cfg["fetch"]
+    deadline = time.monotonic() + time_limit_s if time_limit_s else None
     companies = store.companies_due(conn, f["hours_between_checks"], force=force or bool(slug))
     if source:
         companies = [c for c in companies if c["ats"] == source]
@@ -60,8 +67,12 @@ def fetch_all(conn, cfg: dict, force: bool = False, source: str | None = None,
     # while other sources keep running in parallel.
     slots = {ats: threading.Semaphore(f["max_concurrent_per_source"].get(ats, f["concurrency"])) for ats in sources.SOURCES}
 
-    def work(company, known: frozenset[str]) -> sources.FetchResult:
+    def work(company, known: frozenset[str]) -> sources.FetchResult | None:
         with slots[company["ats"]]:
+            # Checked after getting a slot, because a company can wait a long
+            # time for one (YC runs two at a time). None = skipped for time.
+            if deadline and time.monotonic() > deadline:
+                return None
             return sources.fetch_jobs(company["ats"], company["slug"], company["name"], known)
 
     with ThreadPoolExecutor(max_workers=f["concurrency"]) as pool:
@@ -90,6 +101,11 @@ def fetch_all(conn, cfg: dict, force: bool = False, source: str | None = None,
                 summary.errors.append(f"{label}: {reason}")
                 store.mark_company_failed(conn, c["id"], str(e), False, f["max_failures"])
             else:
+                if result is None:   # time ran out before this one started
+                    summary.left_for_later += 1
+                    if on_progress:
+                        on_progress()
+                    continue
                 for job in result.jobs:
                     job.company_id = c["id"]
                 new_jobs, duplicates = store.save_jobs(conn, result.jobs)

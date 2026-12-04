@@ -160,3 +160,39 @@ def test_search_once_reports_search_errors():
     client = _client([NS(type="web_search_tool_result", content=NS(error_code="too_many_requests"))])
     res = web_search.search_once(client, load_config(), "growth associate", "lever")
     assert res.urls == [] and res.error == "search error: too_many_requests"
+
+
+def test_companies_due_puts_fast_boards_first_then_longest_waiting(conn):
+    hours = {"ashby": 1, "yc": 72}
+    for name, ats in [("Y1", "yc"), ("A1", "ashby"), ("Y2", "yc"), ("A2", "ashby")]:
+        store.add_company(conn, name, ats, name.lower(), "manual")
+    old = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
+    conn.execute("UPDATE companies SET last_checked_at = ? WHERE slug IN ('a1', 'y1')", (old,))
+    # Job-board APIs before YC pages; within each, never-checked before older checks.
+    assert [c["slug"] for c in store.companies_due(conn, hours)] == ["a2", "a1", "y2", "y1"]
+
+
+def test_fetch_stops_starting_companies_when_time_is_up(conn, monkeypatch):
+    from coldbrew import pipeline, sources
+
+    cfg = load_config()
+    for i in range(6):
+        store.add_company(conn, f"C{i}", "ashby", f"c{i}", "manual")
+    started = []
+
+    def fake_fetch(ats, slug, company, known):
+        started.append(slug)
+        return sources.FetchResult(jobs=[])
+
+    monkeypatch.setattr(sources, "fetch_jobs", fake_fetch)
+    monkeypatch.setattr(pipeline, "load_config", lambda: cfg)
+
+    # Time already up: nothing is fetched, everything stays due for next run.
+    summary = pipeline.fetch_all(conn, cfg, time_limit_s=-1)
+    assert started == [] and summary.left_for_later == 6
+    assert len(store.companies_due(conn, cfg["fetch"]["hours_between_checks"])) == 6
+
+    # Plenty of time: all six are checked and none are left.
+    summary = pipeline.fetch_all(conn, cfg, time_limit_s=600)
+    assert len(started) == 6 and summary.left_for_later == 0
+    assert store.companies_due(conn, cfg["fetch"]["hours_between_checks"]) == []

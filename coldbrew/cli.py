@@ -112,7 +112,8 @@ def format_counts(counts: Counter) -> str:
             f"[red]{counts[rules.REJECT]} reject[/red]")
 
 
-def cmd_fetch(force: bool, source: str | None, slug: str | None, limit: int | None, show: int) -> int:
+def cmd_fetch(force: bool, source: str | None, slug: str | None, limit: int | None, show: int,
+              time_limit_min: float | None = None) -> int:
     cfg = load_config()
     conn = store.connect()
     due = store.companies_due(conn, cfg["fetch"]["hours_between_checks"], force=force or bool(slug))
@@ -130,7 +131,8 @@ def cmd_fetch(force: bool, source: str | None, slug: str | None, limit: int | No
     with Progress(console=console) as progress:
         task = progress.add_task(f"Checking {total} companies", total=total)
         summary = pipeline.fetch_all(conn, cfg, force, source, slug, limit,
-                                     on_progress=lambda: progress.advance(task))
+                                     on_progress=lambda: progress.advance(task),
+                                     time_limit_s=time_limit_min * 60 if time_limit_min else None)
 
     table = Table(title="Fetch results")
     for col in ("Source", "Companies", "Jobs seen", "New", "Already had", "Invalid", "Gone (404)", "Errors"):
@@ -143,6 +145,9 @@ def cmd_fetch(force: bool, source: str | None, slug: str | None, limit: int | No
         console.print(f"Filtered {sum(summary.filtered.values())} new jobs: {format_counts(summary.filtered)}")
     for label in summary.deactivated:
         console.print(f"[yellow]Stopped tracking {label}: board gone {cfg['fetch']['max_failures']} checks in a row.[/yellow]")
+    if summary.left_for_later:
+        console.print(f"Time limit ({time_limit_min:g} min) reached: {summary.left_for_later} companies "
+                      "left for the next run, which checks them first.")
     if summary.errors:
         console.print(f"[yellow]{len(summary.errors)} problems[/yellow] (first {min(5, len(summary.errors))}):")
         for e in summary.errors[:5]:
@@ -586,6 +591,9 @@ def classify_within_budget() -> int:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         console.print("[red]No ANTHROPIC_API_KEY.[/red]")
         return 1
+    per_run = cfg["classifier"]["run_max_jobs"]
+    waiting = max(len(jobs) - per_run, 0)
+    jobs = jobs[:per_run]   # newest postings first (list_jobs orders by posted_at)
     cap = cfg["costs"]["monthly_cap_usd"]
     budget = max(cap - costs.month_to_date_usd(conn), 0)
     try:
@@ -596,6 +604,8 @@ def classify_within_budget() -> int:
     console.print(f"Classified {result.attempted}: {result.counts['kept']} kept · {result.counts['dropped']} dropped"
                   + (f" · {result.counts['error']} errors" if result.counts["error"] else "")
                   + f" · ${result.cost_usd:.4f}")
+    if waiting:
+        console.print(f"{waiting} more jobs wait for the next run (at most {per_run} per run).")
     if result.left_for_budget:
         # Not a failure: the cap is doing its job. But you should know.
         console.print(f"[yellow]{result.left_for_budget} jobs not classified: this month's ${cap:.2f} cap is reached. "
@@ -623,7 +633,8 @@ def cmd_run() -> int:
     steps = [
         ("Discover: YC companies", morning, lambda: cmd_discover_yc(None, False)),
         ("Discover: web search", morning and bool(os.environ.get("ANTHROPIC_API_KEY")), lambda: cmd_discover_search(False)),
-        ("Fetch jobs", True, lambda: cmd_fetch(False, None, None, None, 0)),
+        ("Fetch jobs", True, lambda: cmd_fetch(False, None, None, None, 0,
+                                               time_limit_min=cfg["fetch"]["run_time_limit_minutes"])),
         ("Classify (within budget)", True, classify_within_budget),
         ("Send digest", True, lambda: cmd_digest(send=True, sync=False)),
         ("Sync sheet", has_sheet, lambda: run_sheet_sync(store.connect(), cfg)),

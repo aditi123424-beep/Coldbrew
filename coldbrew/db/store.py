@@ -312,6 +312,10 @@ def companies_due(conn: sqlite3.Connection, hours_between_checks: dict[str, floa
         hours = hours_between_checks.get(company["ats"], 1)
         if force or not last or (now - datetime.fromisoformat(last)).total_seconds() >= hours * 3600 - 60:
             due.append(company)
+    # Order matters when a run has a time limit and can't finish the list:
+    # job-board APIs first (fast, one request each), slow YC pages last, and
+    # within each group whoever has waited longest (never-checked first).
+    due.sort(key=lambda c: (c["ats"] == "yc", c["last_checked_at"] or ""))
     return due
 
 

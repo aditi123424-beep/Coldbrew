@@ -75,6 +75,9 @@ jobs:
 
       - name: Run Coldbrew
         env:
+          # Print each line as it happens. Without this Python holds output
+          # back on GitHub's machines, and the log looks empty until the end.
+          PYTHONUNBUFFERED: "1"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DIGEST_TO: ${{ secrets.DIGEST_TO }}
           SHEET_ID: ${{ secrets.SHEET_ID }}

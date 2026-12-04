@@ -275,6 +275,10 @@ classifier:
   effort: low          # low | medium | high. Low is plenty for "read and fill in a form".
   max_tokens: 2048     # ceiling on Claude's reply (its brief reasoning + the JSON)
   concurrency: 5       # how many jobs to send at once
+  # Scheduled runs classify at most this many jobs (newest postings first),
+  # about 5 minutes and ~$0.20, so a backlog can't push a run past GitHub's
+  # 45-minute limit. The rest wait for the next run. Manual `classify` has no cap.
+  run_max_jobs: 500
   # Ask before a single run that would cost more than this (USD).
   confirm_above_usd: 0.50
 
@@ -302,14 +306,19 @@ fetch:
   max_concurrent_per_source:
     workable: 1
     yc: 2
+  # Scheduled runs stop starting new companies after this many minutes, so
+  # classifying, the digest and the sheet always run (GitHub stops a run at 45).
+  # Whatever's left is checked first next run. Manual `fetch` has no limit.
+  run_time_limit_minutes: 15
   # How often each source is re-checked by `fetch` (hours). YC dates are
-  # day-level anyway, and there are ~1,000 YC pages, so once a day is plenty.
+  # day-level anyway, and there are ~1,000 YC pages that YC throttles hard,
+  # so every 3 days (~300 a day across 3 runs) fits in the time limit.
   hours_between_checks:
     greenhouse: 1
     lever: 1
     ashby: 1
     workable: 2
-    yc: 24
+    yc: 72
   # A board that returns "not found" this many runs in a row is switched off.
   max_failures: 3
 
