@@ -86,3 +86,29 @@ CREATE TABLE IF NOT EXISTS companies (
     last_error            TEXT,
     UNIQUE (ats, slug)                        -- never track the same board twice
 );
+
+-- Hiring signals (Phase 9): funding news and "we're hiring" posts. Each one is
+-- stored once (by URL), whether Claude kept it or not, so it's never judged
+-- (or paid for) twice.
+CREATE TABLE IF NOT EXISTS signals (
+    id            INTEGER PRIMARY KEY,
+    kind          TEXT NOT NULL,             -- funding / hiring_post
+    source        TEXT NOT NULL,             -- feed name, or X
+    url           TEXT NOT NULL UNIQUE,      -- dedupe: same link = same signal
+    headline      TEXT NOT NULL,
+    text          TEXT,
+    posted_by     TEXT,
+    published_at  TEXT,
+    first_seen_at TEXT NOT NULL,
+    -- Claude's reading. Facts only from the text; NULL when not stated.
+    keep          INTEGER,
+    company       TEXT,
+    stage         TEXT,
+    amount        TEXT,
+    founder       TEXT,
+    role          TEXT,
+    summary       TEXT,
+    reason        TEXT,
+    ai_model      TEXT,
+    digested_at   TEXT                       -- when it went out in a digest
+);

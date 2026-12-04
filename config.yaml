@@ -350,6 +350,41 @@ discovery:
       - office coordinator
       - early career program
 
+# ---------------------------------------------------------------------------
+# Phase 9: hiring signals (funding news + "we're hiring" posts)
+# ---------------------------------------------------------------------------
+
+signals:
+  model: claude-haiku-5-5
+  max_tokens: 1024
+  # Ignore news and posts older than this. A round from last month is old news.
+  max_age_days: 14
+  # Most signals per digest email; the rest wait for the next one.
+  digest_max: 10
+  funding:
+    # RSS feeds of startup news. Checked 2026-12-03: TechCrunch's Startups
+    # feed carries most funding rounds (its "Venture" feed is mostly about VC
+    # firms' own funds). Crunchbase News, FinSMEs and GeekWire block automated
+    # readers. To add a feed: one more name + url pair.
+    feeds:
+      - name: TechCrunch Startups
+        url: https://techcrunch.com/category/startups/feed/
+    # Kept: any pre-seed, seed, Series A or Series B round. When the news
+    # doesn't name the round, keep it only if it's under this many million USD.
+    max_unnamed_round_usd_millions: 100
+  x_search:
+    enabled: true
+    # Run on the first run of each day. $10 per 1,000 searches: 2/day is about $0.60/month.
+    searches_per_day: 2
+    # Rotated, a couple per day. Quotes mean "this exact phrase".
+    queries:
+      - '"we''re hiring" founding growth'
+      - '"we''re hiring" founding GTM OR sales'
+      - '"we''re hiring" marketing startup NYC'
+      - '"we''re hiring" operations associate startup'
+      - '"hiring" "founder''s office" OR "chief of staff" startup'
+      - '"we''re hiring" product marketing seed startup'
+
 digest:
   max_jobs: 40              # per email; any extra wait for the next digest.
                             # ~1.3KB each; Gmail clips emails over ~102KB, so stay under ~70.

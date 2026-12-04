@@ -11,7 +11,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from coldbrew.models import Job
+from coldbrew.models import Job, Signal
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -471,3 +471,55 @@ def prune(conn: sqlite3.Connection, days: int) -> int:
     # (VACUUM can't run inside a transaction, hence outside the `with` block.)
     conn.execute("VACUUM")
     return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Hiring signals (Phase 9)
+# ---------------------------------------------------------------------------
+
+def known_signal_urls(conn: sqlite3.Connection) -> set[str]:
+    """Every signal link already stored, so we never ask Claude about one twice."""
+    return {row[0] for row in conn.execute("SELECT url FROM signals")}
+
+
+def save_signal(conn: sqlite3.Connection, signal: Signal, model: str) -> int | None:
+    """Store one judged signal. Returns its id, or None if the link was already there."""
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO signals
+               (kind, source, url, headline, text, posted_by, published_at, first_seen_at,
+                keep, company, stage, amount, founder, role, summary, reason, ai_model)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (signal.kind, signal.source, signal.url, signal.headline, signal.text, signal.posted_by,
+             signal.published_at.isoformat() if signal.published_at else None, now,
+             None if signal.keep is None else int(signal.keep), signal.company, signal.stage,
+             signal.amount, signal.founder, signal.role, signal.summary, signal.reason, model),
+        )
+    return cur.lastrowid if cur.rowcount else None
+
+
+def signals_for_digest(conn: sqlite3.Connection, max_age_days: int) -> list[Signal]:
+    """Kept signals not emailed yet, newest first. Signals go stale fast (a
+    round from last month is old news), so the age limit is short."""
+    since = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+    rows = conn.execute(
+        """SELECT * FROM signals
+           WHERE keep = 1 AND digested_at IS NULL AND COALESCE(published_at, first_seen_at) >= ?
+           ORDER BY COALESCE(published_at, first_seen_at) DESC""",
+        (since,),
+    )
+    return [Signal.model_validate(dict(row)) for row in rows]
+
+
+def mark_signals_digested(conn: sqlite3.Connection, signal_ids: list[int]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        conn.executemany("UPDATE signals SET digested_at = ? WHERE id = ?", [(now, i) for i in signal_ids])
+
+
+def list_signals(conn: sqlite3.Connection, kept_only: bool = True, limit: int = 20) -> list[Signal]:
+    where = "WHERE keep = 1" if kept_only else ""
+    rows = conn.execute(
+        f"SELECT * FROM signals {where} ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?", (limit,))
+    return [Signal.model_validate(dict(row)) for row in rows]

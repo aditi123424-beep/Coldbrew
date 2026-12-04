@@ -24,6 +24,25 @@ Apply: {{ job.url }}
 
 + {{ held_back }} more kept, saved for the next digest.
 {% endif %}
+{% if signals %}
+
+== Hiring signals ({{ signals | length }}) ==
+Startups that may hire soon, before any job is posted.
+{% for sig in signals %}
+
+{{ sig.headline }}
+{{ sig.label }}{% if sig.company %} · {{ sig.company }}{% endif %}{% if sig.facts %} · {{ sig.facts }}{% endif %}{% if sig.age %} · {{ sig.age }}{% endif %} · {{ sig.source }}
+{% if sig.summary %}
+{{ sig.summary }}
+{% endif %}
+{% if sig.founder %}
+Founder: {{ sig.founder }}
+{% elif sig.posted_by %}
+Posted by {{ sig.posted_by }}
+{% endif %}
+{{ sig.button }}: {{ sig.url }}
+{% endfor %}
+{% endif %}
 
 --
 Last 24 hours: watched {{ activity.companies }} companies, found {{ activity.jobs_found }} new postings{% if activity.problems %}, {{ activity.problems }} boards had errors{% endif %}.

@@ -114,6 +114,8 @@ def test_run_keeps_going_after_a_failed_step(conn, monkeypatch):
     monkeypatch.setattr(cli, "cmd_discover_search", step("search", 0))
     monkeypatch.setattr(cli, "cmd_fetch", step("fetch", RuntimeError("network down")))
     monkeypatch.setattr(cli, "classify_within_budget", step("classify", 0))
+    signal_calls = []
+    monkeypatch.setattr(cli, "cmd_signals", lambda no_x=False: signal_calls.append(no_x) or 0)
     monkeypatch.setattr(cli, "cmd_digest", step("digest", 1))
     monkeypatch.setattr(cli.store, "prune", lambda *a: 0)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
@@ -126,6 +128,7 @@ def test_run_keeps_going_after_a_failed_step(conn, monkeypatch):
     monkeypatch.setattr(cli, "cmd_digest", step("digest", 0))
     assert cli.cmd_run() == 0
     assert calls == ["fetch", "classify", "digest"]   # second run of the day: no discovery
+    assert signal_calls == [False, True]   # X searched only on the day's first run
 
 
 def test_workflow_file():

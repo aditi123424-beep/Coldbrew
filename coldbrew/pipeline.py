@@ -1,4 +1,5 @@
 """The fetch loop: check every company that's due, save new jobs, filter them.
+Also the signals loop (Phase 9): read the news feeds and X, ask Claude, save.
 
 Kept out of cli.py so the scheduled runs in Phase 8 can call the same code.
 """
@@ -8,6 +9,7 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 import anthropic
 import httpx
@@ -15,8 +17,9 @@ import httpx
 from coldbrew import costs, sources
 from coldbrew.config import load_config
 from coldbrew.db import store
-from coldbrew.filters import classifier, rules
-from coldbrew.models import Job
+from coldbrew.filters import classifier, rules, signal_judge
+from coldbrew.models import Job, Signal
+from coldbrew.sources import funding_news, x_search
 
 
 @dataclass
@@ -197,6 +200,102 @@ def classify_pending(conn, cfg: dict, client, jobs: list[Job], budget_usd: float
     store.log_run(
         conn, "classify", model, fetched=len(jobs), new=0, duplicates=0, invalid=summary.counts["error"],
         passed=summary.counts["kept"], rejected=summary.counts["dropped"],
+        input_tokens=u.input_tokens + u.cache_write_tokens + u.cache_read_tokens,
+        output_tokens=u.output_tokens, cost_usd=summary.cost_usd,
+    )
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Hiring signals (Phase 9)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SignalSummary:
+    found: int = 0             # everything the feeds and searches returned
+    too_old: int = 0
+    already_seen: int = 0
+    judged: list[Signal] = field(default_factory=list)   # new ones Claude read
+    searches: int = 0
+    usage: classifier.Usage = field(default_factory=classifier.Usage)
+    cost_usd: float = 0.0
+    left_for_budget: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def kept(self) -> list[Signal]:
+        return [s for s in self.judged if s.keep]
+
+
+def gather_signals(cfg: dict, client, include_x: bool, summary: SignalSummary) -> list[Signal]:
+    """Everything the feeds (free) and today's X searches (paid) turn up."""
+    found: list[Signal] = []
+    for feed in cfg["signals"]["funding"]["feeds"]:
+        try:
+            found += funding_news.fetch_feed(feed["name"], feed["url"])
+        except (httpx.HTTPError, funding_news.FeedUnreadable, sources.BoardNotFound) as e:
+            # One broken feed shouldn't stop the others (or the X search).
+            summary.errors.append(f"{feed['name']}: {e}")
+    if include_x:
+        for query in x_search.plan_queries(cfg):
+            result = x_search.search(client, cfg, query)
+            summary.searches += result.searches
+            summary.usage += classifier.Usage(result.input_tokens, result.output_tokens)
+            found += result.signals
+            if result.error:
+                summary.errors.append(f"X search {query!r}: {result.error}")
+    return found
+
+
+def collect_signals(conn, cfg: dict, client, include_x: bool, save: bool = True,
+                    budget_usd: float | None = None) -> SignalSummary:
+    """Find new signals and ask Claude about each one.
+
+    Order matters for cost: the free checks (too old? seen before?) run first,
+    so Claude only reads what's genuinely new. With save=False (a dry run)
+    nothing is written to the signals table, but the spend is still logged:
+    the money was really spent. Raises AuthenticationError on a bad key."""
+    s = cfg["signals"]
+    summary = SignalSummary()
+    found = gather_signals(cfg, client, include_x, summary)
+    summary.found = len(found)
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=s["max_age_days"])
+    known = store.known_signal_urls(conn)
+    fresh: list[Signal] = []
+    for signal in found:
+        if signal.published_at and signal.published_at < cutoff:
+            summary.too_old += 1
+        elif signal.url in known:
+            summary.already_seen += 1
+        else:
+            known.add(signal.url)   # also catches the same link twice in one batch
+            fresh.append(signal)
+
+    # Signals are few (a dozen a day), so one at a time is quick enough and
+    # keeps this simpler than the threaded job classifier. About $0.0002 each.
+    spent = costs.cost_usd(summary.usage, s["model"], cfg) + costs.web_search_usd(summary.searches, cfg)
+    for i, signal in enumerate(fresh):
+        if budget_usd is not None and spent >= budget_usd:
+            summary.left_for_budget = len(fresh) - i
+            break
+        judged, usage, error = signal_judge.judge(client, signal, cfg)
+        summary.usage += usage
+        spent = costs.cost_usd(summary.usage, s["model"], cfg) + costs.web_search_usd(summary.searches, cfg)
+        if error:
+            summary.errors.append(f"{signal.headline[:60]}: {error}")
+            continue   # not saved, so the next run tries it again
+        summary.judged.append(judged)
+        if save:
+            judged.id = store.save_signal(conn, judged, s["model"])
+
+    summary.cost_usd = spent
+    u = summary.usage
+    store.log_run(
+        # A dry run is labelled, so it doesn't count as today's X search.
+        conn, "signals", ("feeds+x" if include_x else "feeds") + ("" if save else " (dry run)"),
+        fetched=summary.found, new=len(summary.judged), duplicates=summary.already_seen,
+        invalid=len(summary.errors), passed=len(summary.kept), rejected=len(summary.judged) - len(summary.kept),
         input_tokens=u.input_tokens + u.cache_write_tokens + u.cache_read_tokens,
         output_tokens=u.output_tokens, cost_usd=summary.cost_usd,
     )

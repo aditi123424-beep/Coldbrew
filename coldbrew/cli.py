@@ -27,6 +27,8 @@ Usage:
         your pipeline: counts per status and recent applications
     python -m coldbrew.cli sheets setup | sync
         create your Google Sheet tracker, or sync it both ways now
+    python -m coldbrew.cli signals [--dry-run] [--no-x] [--force] [--list]
+        hiring signals: funding news (free) + today's X searches (~2 cents)
     python -m coldbrew.cli run
         the whole routine, unattended (what GitHub Actions runs)
     python -m coldbrew.cli db pull | push
@@ -63,8 +65,9 @@ from coldbrew.db import archive, store
 from coldbrew.db.store import PROJECT_ROOT
 from coldbrew.digest.builder import build_digest
 from coldbrew.filters import classifier, rules
-from coldbrew.models import Job
+from coldbrew.models import Job, Signal
 from coldbrew.discovery import probe, web_search, yc_probe
+from coldbrew.sources import x_search
 
 console = Console()
 
@@ -291,6 +294,89 @@ def cmd_discover_search(force: bool) -> int:
     console.print(f"Cost: [bold]${run_cost:.4f}[/bold] · this month ${costs.month_to_date_usd(conn):.3f} of ${cap:.2f}")
     return 0
 
+def x_searched_today(conn) -> bool:
+    today = datetime.now(timezone.utc).date().isoformat()
+    return bool(conn.execute("SELECT 1 FROM runs WHERE source = 'signals' AND target = 'feeds+x' "
+                             "AND started_at >= ? LIMIT 1", (today,)).fetchone())
+
+
+def signal_who(signal: Signal) -> str:
+    """The person to show: a named founder, else (for posts) whose account it is."""
+    if signal.founder:
+        return f"founder {signal.founder}"
+    return f"posted by {signal.posted_by}" if signal.posted_by else ""
+
+
+def print_signals(signals: list[Signal], title: str, show_dropped: bool = True) -> None:
+    table = Table(title=title, show_lines=False)
+    table.add_column("", width=2)
+    table.add_column("When", no_wrap=True)
+    table.add_column("Company")
+    table.add_column("What")
+    table.add_column("Headline / why")
+    now = datetime.now(timezone.utc)
+    for sig in signals:
+        if not sig.keep and not show_dropped:
+            continue
+        mark = "[green]✓[/green]" if sig.keep else "[dim]✗[/dim]"
+        when = sig.published_at or sig.first_seen_at
+        what = (" · ".join(x for x in (sig.stage if sig.stage not in ("none", "unknown") else None, sig.amount) if x)
+                if sig.kind == "funding" else (sig.role or "hiring post"))
+        who = signal_who(sig)
+        table.add_row(mark, format_age((now - when).total_seconds() / 3600 if when else None),
+                      sig.company or "[dim]?[/dim]", what + (f"\n[dim]{who}[/dim]" if who else ""),
+                      f"{sig.headline[:90]}\n[dim]{sig.reason or ''}[/dim]")
+    console.print(table)
+
+
+def cmd_signals(dry_run: bool = False, no_x: bool = False, force: bool = False, list_only: bool = False) -> int:
+    cfg = load_config()
+    conn = store.connect()
+    if list_only:
+        print_signals(store.list_signals(conn), "Recent kept signals")
+        return 0
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        console.print("[red]No ANTHROPIC_API_KEY found.[/red] Put your key in .env (see .env.example).")
+        return 1
+    cap = cfg["costs"]["monthly_cap_usd"]
+    budget = cap - costs.month_to_date_usd(conn)
+    if budget <= 0:
+        console.print(f"[red]Monthly cap reached (${cap:.2f}).[/red] Not checking signals.")
+        return 1
+
+    x_cfg = cfg["signals"]["x_search"]
+    include_x = x_cfg["enabled"] and not no_x and (force or dry_run or not x_searched_today(conn))
+    if x_cfg["enabled"] and not no_x and not include_x:
+        console.print("[dim]X already searched today; reading the news feeds only (use --force to search again).[/dim]")
+    for feed in cfg["signals"]["funding"]["feeds"]:
+        console.print(f"  [dim]reading {feed['name']}[/dim]")
+    if include_x:
+        for query in x_search.plan_queries(cfg):
+            console.print(f"  [dim]searching X for {query}[/dim]")
+
+    try:
+        summary = pipeline.collect_signals(conn, cfg, anthropic.Anthropic(), include_x,
+                                           save=not dry_run, budget_usd=budget)
+    except anthropic.AuthenticationError:
+        console.print("[red]Anthropic rejected the API key.[/red] Check ANTHROPIC_API_KEY in .env.")
+        return 1
+
+    if summary.judged:
+        print_signals(summary.judged, "New signals" + (" (dry run: nothing saved)" if dry_run else ""))
+    console.print(f"Found {summary.found} · {summary.too_old} too old · {summary.already_seen} seen before · "
+                  f"{len(summary.judged)} new: [green]{len(summary.kept)} kept[/green] · "
+                  f"{len(summary.judged) - len(summary.kept)} dropped"
+                  + (f" · {summary.searches} X searches" if summary.searches else ""))
+    for e in summary.errors:
+        console.print(f"  [yellow]{e}[/yellow]")
+    if summary.left_for_budget:
+        console.print(f"[yellow]{summary.left_for_budget} signals wait: this month's ${cap:.2f} cap is reached.[/yellow]")
+    console.print(f"Cost: [bold]${summary.cost_usd:.4f}[/bold] · this month ${costs.month_to_date_usd(conn):.3f} of ${cap:.2f}")
+    if dry_run:
+        console.print("[dim]Dry run: nothing saved. Save them with: python -m coldbrew.cli signals[/dim]")
+    return 0
+
+
 def cmd_filter(company: str | None) -> int:
     conn = store.connect()
     jobs = store.list_jobs(conn, limit=None, company=company)
@@ -478,8 +564,10 @@ def cmd_digest(send: bool, sync: bool = True) -> int:
 
     # Only now, with Gmail's confirmation, do we mark these jobs as emailed.
     store.mark_digested(conn, digest.job_ids)
+    store.mark_signals_digested(conn, digest.signal_ids)
     store.log_run(conn, "digest", "gmail", fetched=count, new=count, duplicates=0, invalid=0)
-    console.print(f"[green]Sent to {to}[/green] (Gmail id {message_id}). {count} jobs marked as emailed.")
+    console.print(f"[green]Sent to {to}[/green] (Gmail id {message_id}). {count} jobs"
+                  + (f" and {len(digest.signal_ids)} signals" if digest.signal_ids else "") + " marked as emailed.")
 
     if sync and cfg["sheets"]["sync_after_digest"] and os.environ.get("SHEET_ID", "").strip():
         # The email already went out, so a sync problem is a warning, not a failure.
@@ -636,6 +724,9 @@ def cmd_run() -> int:
         ("Fetch jobs", True, lambda: cmd_fetch(False, None, None, None, 0,
                                                time_limit_min=cfg["fetch"]["run_time_limit_minutes"])),
         ("Classify (within budget)", True, classify_within_budget),
+        # Feeds every run (free); X searches only on the day's first run.
+        ("Hiring signals", bool(os.environ.get("ANTHROPIC_API_KEY")),
+         lambda: cmd_signals(no_x=not morning)),
         ("Send digest", True, lambda: cmd_digest(send=True, sync=False)),
         ("Sync sheet", has_sheet, lambda: run_sheet_sync(store.connect(), cfg)),
         ("Tidy database", True, lambda: console.print(
@@ -792,6 +883,12 @@ def main() -> int:
     db.add_argument("--yes", action="store_true", help="push without asking")
     db.add_argument("path", nargs="?", default="coldbrew.db.gz", help="archive file for pack/unpack")
 
+    sg = sub.add_parser("signals", help="Hiring signals: funding news and \"we're hiring\" posts on X")
+    sg.add_argument("--dry-run", action="store_true", help="Show what's found and what Claude would keep; save nothing")
+    sg.add_argument("--no-x", action="store_true", help="Read the news feeds only (free apart from Claude reading them)")
+    sg.add_argument("--force", action="store_true", help="Search X again even if it was searched today")
+    sg.add_argument("--list", action="store_true", help="Show recent kept signals; no fetching")
+
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
     dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
 
@@ -824,6 +921,8 @@ def main() -> int:
         return cmd_tracker()
     if args.command == "sheets":
         return cmd_sheets(args.action)
+    if args.command == "signals":
+        return cmd_signals(args.dry_run, args.no_x, args.force, args.list)
     if args.command == "run":
         return cmd_run()
     if args.command == "db":

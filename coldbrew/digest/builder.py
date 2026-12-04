@@ -14,7 +14,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from coldbrew import costs
 from coldbrew.db import store
-from coldbrew.models import Job
+from coldbrew.models import Job, Signal
 
 TEMPLATES = Path(__file__).with_name("templates")
 OTHER_TRACK = "Other"
@@ -43,10 +43,11 @@ class Digest:
     text: str
     job_ids: list[int]      # mark these as emailed once Gmail confirms delivery
     held_back: int          # kept jobs over max_jobs, saved for the next digest
+    signal_ids: list[int] = field(default_factory=list)   # same, for hiring signals
 
     @property
     def is_empty(self) -> bool:
-        return not self.job_ids
+        return not self.job_ids and not self.signal_ids
 
 
 def age_label(job: Job, now: datetime) -> str:
@@ -96,11 +97,38 @@ def group_by_track(jobs: list[Job], cfg: dict, now: datetime) -> list[Section]:
     return [s for s in sections.values() if s.jobs]
 
 
-def subject_line(count: int, high: int) -> str:
+def subject_line(count: int, high: int, signals: int = 0) -> str:
+    extra = f" · {signals} hiring signal{'' if signals == 1 else 's'}" if signals else ""
     if not count:
-        return "Coldbrew: no new jobs today"
+        return f"Coldbrew: no new jobs today{extra}"
     jobs = "job" if count == 1 else "jobs"
-    return f"Coldbrew: {count} new {jobs}" + (f" ({high} high fit)" if high else "")
+    return f"Coldbrew: {count} new {jobs}" + (f" ({high} high fit)" if high else "") + extra
+
+
+STAGE_LABELS = {"pre-seed": "Pre-seed", "seed": "Seed", "Series A": "Series A", "Series B": "Series B"}
+
+
+def signal_card(signal: Signal, now: datetime) -> dict:
+    """What one signal shows. Only fields Claude found in the text appear; a
+    missing founder is simply left out rather than filled with a guess."""
+    when = signal.published_at or signal.first_seen_at
+    hours = max((now - when).total_seconds() / 3600, 0) if when else None
+    age = "" if hours is None else (f"{hours:.0f}h ago" if hours < 48 else f"{hours / 24:.0f}d ago")
+    is_funding = signal.kind == "funding"
+    facts = [STAGE_LABELS.get(signal.stage or ""), signal.amount] if is_funding else [signal.role]
+    return {
+        "label": "Funding" if is_funding else "Hiring post",
+        "headline": signal.headline,
+        "company": signal.company,
+        "facts": " · ".join(f for f in facts if f),
+        "founder": signal.founder,
+        "posted_by": None if is_funding else signal.posted_by,
+        "summary": signal.summary,
+        "source": signal.source,
+        "age": age,
+        "url": safe_url(signal.url),
+        "button": "Read the news" if is_funding else "See the post",
+    }
 
 
 def activity(conn, now: datetime, cfg: dict) -> dict:
@@ -125,9 +153,11 @@ def build_digest(conn, cfg: dict, now: datetime | None = None) -> Digest:
     chosen, held_back = ranked[: d["max_jobs"]], max(len(ranked) - d["max_jobs"], 0)
     high = sum(1 for j in chosen if j.ai_fit == "high")
     sections = group_by_track(chosen, cfg, now)
+    s = cfg["signals"]
+    signals = store.signals_for_digest(conn, s["max_age_days"])[: s["digest_max"]]
 
     context = {
-        "subject": subject_line(len(chosen), high),
+        "subject": subject_line(len(chosen), high, len(signals)),
         # Your local date, not the server's: at 9pm in New York it's already
         # tomorrow in UTC.
         "date": now.astimezone(ZoneInfo(d["timezone"])).strftime("%A, %B %-d"),
@@ -135,7 +165,8 @@ def build_digest(conn, cfg: dict, now: datetime | None = None) -> Digest:
         "high": high,
         "held_back": held_back,
         "sections": sections,
-        "track_counts": {s.track: len(s.jobs) for s in sections},
+        "track_counts": {sec.track: len(sec.jobs) for sec in sections},
+        "signals": [signal_card(sig, now) for sig in signals],
         "activity": activity(conn, now, cfg),
     }
     return Digest(
@@ -144,4 +175,5 @@ def build_digest(conn, cfg: dict, now: datetime | None = None) -> Digest:
         text=_env.get_template("digest.txt.j2").render(**context),
         job_ids=[j.id for j in chosen],
         held_back=held_back,
+        signal_ids=[sig.id for sig in signals],
     )
