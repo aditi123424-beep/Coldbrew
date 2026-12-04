@@ -36,13 +36,13 @@
   {# Masthead #}
   <tr><td style="padding:0 0 28px; border-bottom:1px solid {{ ink }};">
     <div style="font-family:{{ sans }}; font-size:11px; letter-spacing:3px; text-transform:uppercase; color:{{ muted }};">{{ date }}</div>
-    <div style="font-family:{{ serif_display }}; font-size:44px; line-height:1.05; font-style:italic; margin-top:10px;">Coldbrew</div>
+    <div style="font-family:{{ serif_display }}; font-size:64px; line-height:1; font-style:italic; margin-top:10px;">Coldbrew</div>
     {% if count %}
     <div style="font-family:{{ serif }}; font-size:17px; line-height:1.5; margin-top:12px;">
-      <strong>{{ count }} new role{{ "" if count == 1 else "s" }}</strong> <em>worth your time</em>{% if high %}, <strong style="color:{{ raspberry }};">{{ high }} a strong fit</strong>{% endif %}.
+      <em>{{ count }} new role{{ "" if count == 1 else "s" }} worth your time{% if high %}, {{ high }} of them a strong fit{% endif %}.</em>
     </div>
     <div style="font-family:{{ sans }}; font-size:11px; letter-spacing:2px; text-transform:uppercase; color:{{ muted }}; margin-top:10px;">
-      {% for track, n in track_counts.items() %}<span style="color:{{ track_colors[(loop.index0) % 3] }}; font-weight:bold;">{{ track }} {{ n }}</span>{% if not loop.last %} &nbsp;/&nbsp; {% endif %}{% endfor %}
+      {% for track, n in track_counts.items() %}{{ track }} {{ n }}{% if not loop.last %} &nbsp;/&nbsp; {% endif %}{% endfor %}
     </div>
     {% else %}
     <div style="font-family:{{ serif }}; font-size:17px; line-height:1.5; margin-top:12px;"><em>Nothing new today.</em> Coldbrew keeps watching.</div>
