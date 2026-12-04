@@ -2,7 +2,7 @@
 
 *A personal job-search agent that brews quietly in the background.*
 
-Three times a day, Coldbrew checks about 1,400 startup job boards and the funding news. It keeps the early-career roles worth applying to and emails you a short digest. When you find a company you like, it researches it and drafts a cold email for you to approve. It **never sends anything to a company**: approved drafts wait in your Gmail Drafts folder.
+Twice a day, Coldbrew checks about 1,400 startup job boards and the funding news. It keeps the early-career roles worth applying to and emails you a short digest. When you find a company you like, it researches it and drafts a cold email for you to approve. It **never sends anything to a company**: approved drafts wait in your Gmail Drafts folder.
 
 ![A real outreach draft: the agent researches Pure, every fact is checked, and the draft waits for approval](docs/demo.gif)
 
@@ -49,7 +49,7 @@ flowchart TD
     YOU --> GATE
     GATE -->|yes| DRAFTS["Gmail Drafts<br/>never sent"]
 
-    subgraph Cloud ["GitHub Actions · 3× a day"]
+    subgraph Cloud ["GitHub Actions · twice a day"]
         RULES
         CLASSIFY
         JUDGE
@@ -93,12 +93,12 @@ Coldbrew uses your own Claude API key. Most steps are free. Rough costs:
 | Step | Cost |
 |---|---|
 | Fetching job boards, RSS, rules filter, digest, sheet | free |
-| Classifying new jobs (Haiku) | about $0.001 a job, ~$0.10 to $0.20 a run |
+| Classifying new jobs (Haiku) | about 0.03¢ a job (500 jobs ≈ 15¢) |
 | Discovering companies by web search | ~4¢ a day |
 | Hiring signals | ~2.5¢ a run |
 | One researched outreach draft (Sonnet) | ~3–10¢, stopped at 60¢ by a budget limit |
 
-`config.yaml` warns you when a month passes `monthly_cap_usd` ($5 by default). The first run on a new copy costs more, because it classifies the whole backlog at once.
+`config.yaml` warns you when a month passes `monthly_cap_usd` ($5 by default). The first few runs on a new copy cost more while they work through the backlog of existing jobs (500 per run).
 
 ---
 
@@ -168,7 +168,7 @@ python -m coldbrew.cli db push
 
 Until the `ANTHROPIC_API_KEY` secret exists, scheduled runs in your copy skip themselves with a note instead of failing.
 
-The workflow (`.github/workflows/coldbrew.yml`) runs at 13:23, 18:23 and 23:23 UTC, which is 8:23 am, 1:23 pm and 6:23 pm in New York in winter. Change the `cron` line for your own time zone. GitHub only registers a schedule change when the line changes and is pushed. Use **Actions → Coldbrew → Run workflow** to run it by hand.
+The workflow (`.github/workflows/coldbrew.yml`) runs at 13:23 and 22:23 UTC, which is 8:23 am and 5:23 pm in New York in winter. Each run takes about 19 minutes, so twice a day uses about 1,100 of a private repo's 2,000 free GitHub Actions minutes a month. Change the `cron` line for your own time zone. GitHub only registers a schedule change when the line changes and is pushed. Use **Actions → Coldbrew → Run workflow** to run it by hand.
 
 ### 5. Outreach drafts (optional)
 
