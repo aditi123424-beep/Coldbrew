@@ -17,3 +17,9 @@ digest_preview.html
 # Database moving between laptop and cloud
 *.db.gz
 *.db.bak
+
+# macOS folder settings
+.DS_Store
+# Any stray copy of Google credentials, whatever macOS names it
+**/credentials*.json
+**/client_secret*.json
