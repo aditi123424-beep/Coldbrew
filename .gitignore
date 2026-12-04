@@ -10,3 +10,6 @@ token.json
 .venv/
 __pycache__/
 *.pyc
+
+# Digest preview
+digest_preview.html

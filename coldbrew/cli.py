@@ -17,6 +17,10 @@ Usage:
         show stored jobs and why they got their verdict
     python -m coldbrew.cli classify [--dry-run] [--limit N] [--yes]
         ask Claude to judge and tag every pass/review job not yet classified
+    python -m coldbrew.cli auth gmail
+        one-time Google sign-in so Coldbrew can email you the digest
+    python -m coldbrew.cli digest [--send]
+        build the digest of new kept jobs; preview in your browser, or --send it
 
 Example:
     python -m coldbrew.cli companies add greenhouse anthropic
@@ -26,6 +30,7 @@ Example:
 import argparse
 import os
 import sys
+import webbrowser
 from collections import Counter
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,10 +42,11 @@ from rich.console import Console
 from rich.progress import Progress
 from rich.table import Table
 
-from coldbrew import costs, pipeline, sources
+from coldbrew import costs, gmail, pipeline, sources
 from coldbrew.config import load_config
 from coldbrew.db import store
 from coldbrew.db.store import PROJECT_ROOT
+from coldbrew.digest.builder import build_digest
 from coldbrew.filters import classifier, rules
 from coldbrew.models import Job
 from coldbrew.discovery import probe, web_search, yc_probe
@@ -406,6 +412,76 @@ def cmd_classify(dry_run: bool, limit: int | None, yes: bool) -> int:
     return 0
 
 
+GMAIL_SETUP = """[bold]One-time Gmail setup[/bold] (about 10 minutes):
+  1. https://console.cloud.google.com -> create a project (any name, e.g. Coldbrew)
+  2. APIs & Services -> Library -> "Gmail API" -> Enable
+  3. Google Auth platform -> Branding: app name Coldbrew, your email as support contact
+     Audience: user type External, then add your own Gmail address under Test users
+  4. Clients -> Create client -> Application type: Desktop app -> Create -> Download JSON
+  5. Save that file as credentials.json in {root}
+  6. Run this command again."""
+
+
+def cmd_auth_gmail() -> int:
+    if not gmail.CREDENTIALS_PATH.exists():
+        console.print(GMAIL_SETUP.format(root=PROJECT_ROOT))
+        return 1
+    console.print("Opening your browser to sign in to Google...")
+    console.print("[dim]Google may warn that the app isn't verified: that's your own app. "
+                  "Click Continue to approve.[/dim]")
+    try:
+        gmail.sign_in()
+    except gmail.GmailNotReady as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    console.print(f"[green]Signed in.[/green] Saved {gmail.TOKEN_PATH.name} (git-ignored). "
+                  "Coldbrew can now send email as you, and nothing else.")
+    console.print("[dim]Next: python -m coldbrew.cli digest[/dim]")
+    return 0
+
+
+def cmd_digest(send: bool) -> int:
+    cfg = load_config()
+    conn = store.connect()
+    digest = build_digest(conn, cfg)
+    count = len(digest.job_ids)
+    console.print(f"Digest: [bold]{digest.subject}[/bold]"
+                  + (f" · {digest.held_back} more held for next time" if digest.held_back else ""))
+
+    if not send:
+        # Preview: write the email to a file and open it. Sends and marks nothing.
+        path = PROJECT_ROOT / cfg["digest"]["preview_file"]
+        path.write_text(digest.html)
+        webbrowser.open(path.as_uri())
+        console.print(f"Preview saved to {path.name} and opened in your browser. Nothing was sent.")
+        console.print("[dim]Send it with: python -m coldbrew.cli digest --send[/dim]")
+        return 0
+
+    if digest.is_empty and not cfg["digest"]["send_when_empty"]:
+        console.print("Nothing new to send (send_when_empty is off in config.yaml).")
+        return 0
+    to = os.environ.get("DIGEST_TO", "").strip()
+    if not to:
+        console.print("[red]No DIGEST_TO in .env.[/red] Add your own email address there (see .env.example).")
+        return 1
+
+    try:
+        message_id = gmail.send(gmail.build_message(to, digest.subject, digest.html, digest.text))
+    except gmail.GmailNotReady as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    except Exception as e:  # network or Gmail API error: report it, mark nothing
+        console.print(f"[red]Gmail didn't accept the email:[/red] {e}")
+        console.print("[dim]No jobs were marked as sent, so they'll be in the next digest.[/dim]")
+        return 1
+
+    # Only now, with Gmail's confirmation, do we mark these jobs as emailed.
+    store.mark_digested(conn, digest.job_ids)
+    store.log_run(conn, "digest", "gmail", fetched=count, new=count, duplicates=0, invalid=0)
+    console.print(f"[green]Sent to {to}[/green] (Gmail id {message_id}). {count} jobs marked as emailed.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="coldbrew")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -454,6 +530,12 @@ def main() -> int:
     cl.add_argument("--limit", type=int, help="Only classify this many (newest first)")
     cl.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
 
+    au = sub.add_parser("auth", help="Sign in to a service")
+    au.add_argument("service", choices=["gmail"])
+
+    dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
+    dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
+
     # Load ANTHROPIC_API_KEY (and later, other secrets) from .env into the
     # environment. Real environment variables win, which is what GitHub Actions uses.
     load_dotenv(PROJECT_ROOT / ".env")
@@ -475,6 +557,10 @@ def main() -> int:
         return cmd_jobs(args.company, args.status, args.kept, args.limit)
     if args.command == "classify":
         return cmd_classify(args.dry_run, args.limit, args.yes)
+    if args.command == "auth":
+        return cmd_auth_gmail()
+    if args.command == "digest":
+        return cmd_digest(args.send)
     return 1
 
 

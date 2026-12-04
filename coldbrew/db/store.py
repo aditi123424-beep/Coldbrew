@@ -8,7 +8,7 @@ what's happening.
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from coldbrew.models import Job
@@ -45,6 +45,8 @@ ADDED_COLUMNS = {
         "ai_track": "TEXT", "ai_model": "TEXT", "ai_error": "TEXT", "classified_at": "TEXT",
         # Phase 5
         "posted_approx": "INTEGER NOT NULL DEFAULT 0", "company_id": "INTEGER",
+        # Phase 6
+        "digested_at": "TEXT",
     },
     "runs": {
         # Phase 3
@@ -138,6 +140,7 @@ def save_jobs(conn: sqlite3.Connection, jobs: list[Job]) -> tuple[list[Job], int
             )
             # rowcount is 1 if a row was inserted, 0 if it was ignored.
             if cursor.rowcount == 1:
+                job.id = cursor.lastrowid  # the row id SQLite just assigned
                 new_jobs.append(job)
             else:
                 duplicates += 1
@@ -216,7 +219,7 @@ def list_jobs(
     if limit is not None:
         sql += " LIMIT ?"
         params.append(limit)
-    # Job ignores extra columns (dedupe_key, first_seen_at...) it doesn't define.
+    # Job ignores extra columns (dedupe_key, last_seen_at...) it doesn't define.
     return [Job.model_validate(dict(row)) for row in conn.execute(sql, params)]
 
 
@@ -352,3 +355,33 @@ def known_urls(conn: sqlite3.Connection, company_id: int) -> frozenset[str]:
     details they already have (YC opens one page per job)."""
     rows = conn.execute("SELECT url FROM jobs WHERE company_id = ?", (company_id,))
     return frozenset(r[0] for r in rows)
+
+
+# --- Digest (Phase 6) -------------------------------------------------------
+
+
+def jobs_for_digest(conn: sqlite3.Connection, max_age_days: int) -> list[Job]:
+    """Jobs Claude kept that haven't been emailed yet, newest first.
+
+    For fuzzy YC dates we go by when Coldbrew first found the job instead,
+    so a "~1 month" estimate can't hide a posting we only just discovered."""
+    since = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+    rows = conn.execute(
+        """SELECT * FROM jobs
+           WHERE ai_keep = 1 AND filter_status != 'reject' AND digested_at IS NULL
+             AND (CASE WHEN posted_approx = 1 OR posted_at IS NULL THEN first_seen_at ELSE posted_at END) >= ?
+           ORDER BY posted_at DESC NULLS LAST""",
+        (since,),
+    )
+    return [Job.model_validate(dict(row)) for row in rows]
+
+
+def mark_digested(conn: sqlite3.Connection, job_ids: list[int]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        conn.executemany("UPDATE jobs SET digested_at = ? WHERE id = ?", [(now, i) for i in job_ids])
+
+
+def last_runs_since(conn: sqlite3.Connection, since: str) -> list[sqlite3.Row]:
+    """Runs since a point in time, for the digest's "what happened" footer."""
+    return conn.execute("SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at", (since,)).fetchall()

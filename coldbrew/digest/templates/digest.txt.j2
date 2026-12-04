@@ -1,0 +1,30 @@
+{# Plain-text version, for mail apps that don't show HTML (and for previews). #}
+COLDBREW · {{ date }}
+{% if count %}
+{{ count }} new job{{ "" if count == 1 else "s" }} for you ({{ high }} high fit)
+{% else %}
+No new jobs today. Coldbrew keeps watching.
+{% endif %}
+{% for section in sections %}
+
+== {{ section.track }} ({{ section.jobs | length }}) ==
+{% for job in section.jobs %}
+
+{{ job.title }}
+{{ job.company }} · {{ job.location }}
+{{ "High" if job.fit == "high" else "Medium" }} fit · {{ job.age }}{% if job.timing %} · {{ job.timing }}{% endif %}
+
+{% if job.reason %}
+{{ job.reason }}
+{% endif %}
+Apply: {{ job.url }}
+{% endfor %}
+{% endfor %}
+{% if held_back %}
+
++ {{ held_back }} more kept, saved for the next digest.
+{% endif %}
+
+--
+Last 24 hours: watched {{ activity.companies }} companies, found {{ activity.jobs_found }} new postings{% if activity.problems %}, {{ activity.problems }} boards had errors{% endif %}.
+Claude spend this month: ${{ "%.2f" | format(activity.spent) }} of ${{ "%.2f" | format(activity.cap) }}

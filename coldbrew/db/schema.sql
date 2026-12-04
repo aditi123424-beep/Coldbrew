@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     ai_track       TEXT,                     -- resume track, derived from category via config.yaml
     ai_model       TEXT,
     ai_error       TEXT,                     -- set if classification failed; retried next run
-    classified_at  TEXT
+    classified_at  TEXT,
+    digested_at    TEXT                      -- when it went out in a digest email (Phase 6)
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs (posted_at);

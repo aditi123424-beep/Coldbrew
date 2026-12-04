@@ -340,3 +340,13 @@ discovery:
       - strategy and operations associate
       - office coordinator
       - early career program
+
+digest:
+  max_jobs: 40              # per email; any extra wait for the next digest.
+                            # ~1.3KB each; Gmail clips emails over ~102KB, so stay under ~70.
+  timezone: America/New_York  # for the date in the email (servers run on UTC)
+  send_when_empty: false    # true = still email you on days with nothing new
+  # Only include jobs posted (or, for fuzzy YC dates, first found) within this
+  # many days. Older keepers are skipped, not lost: `jobs --kept` still shows them.
+  max_age_days: 21
+  preview_file: digest_preview.html   # written by `digest --preview` (git-ignored)

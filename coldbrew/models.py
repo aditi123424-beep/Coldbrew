@@ -15,13 +15,14 @@ class Job(BaseModel):
     id: int | None = None     # database row id; None until saved
     source: str               # which source found it, e.g. "greenhouse"
     source_job_id: str        # the source's own id for the posting
-    company: str              # board token for now; real display names later
+    company: str              # display name, e.g. "Anthropic"
     title: str
     location: str = ""
     url: str                  # direct link to the application page
     posted_at: datetime | None = None
     posted_approx: bool = False  # True when the source only gives fuzzy dates ("7 days")
     company_id: int | None = None
+    first_seen_at: datetime | None = None  # set by the database when first saved
     description: str | None = None  # plain text (HTML already stripped)
     filter_status: str | None = None          # pass / review / reject
     filter_reasons: list[str] = []
