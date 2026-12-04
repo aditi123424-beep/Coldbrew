@@ -29,8 +29,8 @@ Usage:
         create your Google Sheet tracker, or sync it both ways now
     python -m coldbrew.cli run
         the whole routine, unattended (what GitHub Actions runs)
-    python -m coldbrew.cli db pull
-        download the cloud copy of the database to this laptop
+    python -m coldbrew.cli db pull | push
+        download the cloud copy of the database, or upload yours (once, at setup)
 
 Example:
     python -m coldbrew.cli companies add greenhouse anthropic
@@ -40,6 +40,7 @@ Example:
 import argparse
 import os
 import subprocess
+import tempfile
 import sys
 import time
 import webbrowser
@@ -654,8 +655,8 @@ def cmd_run() -> int:
     return 1 if any(r == "FAILED" for _, r in results) else 0
 
 
-def cmd_db(action: str, path: str | None) -> int:
-    """pack/unpack are for the GitHub workflow; pull is for you."""
+def cmd_db(action: str, path: str | None, yes: bool = False) -> int:
+    """pack/unpack are for the GitHub workflow; pull and push are for you."""
     db_path = store.DEFAULT_DB_PATH
     if action == "pack":
         archive.pack(db_path, Path(path))
@@ -663,6 +664,8 @@ def cmd_db(action: str, path: str | None) -> int:
     if action == "unpack":
         archive.unpack(Path(path), db_path)
         return 0
+    if action == "push":
+        return db_push(db_path, yes)
 
     # pull: fetch the `data` branch and unpack its database over the local one.
     fetched = subprocess.run(["git", "fetch", "--depth=1", "origin", "data"], cwd=PROJECT_ROOT,
@@ -683,6 +686,30 @@ def cmd_db(action: str, path: str | None) -> int:
     archive.unpack(archive_path, db_path)
     archive_path.unlink()
     console.print("[green]Downloaded the cloud database.[/green] Look around freely; changes stay on this laptop.")
+    return 0
+
+
+def db_push(db_path: Path, yes: bool) -> int:
+    """Upload this laptop's database as the cloud copy, once, before the first
+    scheduled run, so the cloud starts with your history instead of empty."""
+    remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=PROJECT_ROOT, capture_output=True, text=True)
+    if remote.returncode != 0:
+        console.print("[red]No GitHub repository connected yet[/red] (git remote 'origin').")
+        return 1
+    if not yes and input("This replaces the cloud copy of your database with this laptop's. Continue? [y/N] ").strip().lower() != "y":
+        console.print("Cancelled.")
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        archive.pack(db_path, Path(tmp) / "coldbrew.db.gz")
+        # Same one-commit `data` branch the workflow writes.
+        for cmd in (["git", "init", "-q", "-b", "data"], ["git", "add", "coldbrew.db.gz"],
+                    ["git", "commit", "-q", "-m", "Database uploaded from laptop"],
+                    ["git", "push", "-q", "--force", remote.stdout.strip(), "data"]):
+            done = subprocess.run(cmd, cwd=tmp)
+            if done.returncode != 0:
+                console.print(f"[red]Failed at: {' '.join(cmd[:3])}[/red]")
+                return 1
+    console.print("[green]Uploaded.[/green] Scheduled runs will continue from this database.")
     return 0
 
 
@@ -750,7 +777,8 @@ def main() -> int:
     sub.add_parser("run", help="The whole routine, unattended (what GitHub Actions runs)")
 
     db = sub.add_parser("db", help="Move the database: pull (from the cloud), or pack/unpack (used by the workflow)")
-    db.add_argument("action", choices=["pull", "pack", "unpack"])
+    db.add_argument("action", choices=["pull", "push", "pack", "unpack"])
+    db.add_argument("--yes", action="store_true", help="push without asking")
     db.add_argument("path", nargs="?", default="coldbrew.db.gz", help="archive file for pack/unpack")
 
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
@@ -788,7 +816,7 @@ def main() -> int:
     if args.command == "run":
         return cmd_run()
     if args.command == "db":
-        return cmd_db(args.action, args.path)
+        return cmd_db(args.action, args.path, args.yes)
     if args.command == "digest":
         return cmd_digest(args.send)
     return 1
