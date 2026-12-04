@@ -350,3 +350,7 @@ digest:
   # many days. Older keepers are skipped, not lost: `jobs --kept` still shows them.
   max_age_days: 21
   preview_file: digest_preview.html   # written by `digest --preview` (git-ignored)
+
+sheets:
+  title: Coldbrew Job Tracker   # name of the spreadsheet `sheets setup` creates
+  sync_after_digest: true       # update the sheet right after each `digest --send`

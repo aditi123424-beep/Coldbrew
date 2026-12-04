@@ -32,7 +32,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     ai_model       TEXT,
     ai_error       TEXT,                     -- set if classification failed; retried next run
     classified_at  TEXT,
-    digested_at    TEXT                      -- when it went out in a digest email (Phase 6)
+    digested_at    TEXT,                     -- when it went out in a digest email (Phase 6)
+    -- Your application tracking (Phase 7)
+    status         TEXT,                     -- NULL = new; saved / applied / interviewing / ...
+    status_changed_at TEXT,
+    applied_at     TEXT,                     -- date you applied (YYYY-MM-DD)
+    notes          TEXT,
+    -- What Coldbrew last wrote to / read from the Google Sheet. Comparing the
+    -- sheet and the database against these tells us which side you changed.
+    sheet_status   TEXT,                     -- NULL = not in the sheet yet
+    sheet_notes    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs (posted_at);

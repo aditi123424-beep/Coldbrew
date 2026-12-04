@@ -43,7 +43,7 @@
         {% else %}
         <span style="background:#fbf0d9; color:#8a5a00; padding:2px 8px; border-radius:10px; font-weight:600;">Medium fit</span>
         {% endif %}
-        &nbsp;{{ job.age }}{% if job.timing %} &middot; {{ job.timing }}{% endif %}
+        &nbsp;{{ job.age }}{% if job.timing %} &middot; {{ job.timing }}{% endif %} &middot; #{{ job.id }}
       </div>
       <div style="font-size:17px; font-weight:700; margin-top:8px;">{{ job.title }}</div>
       <div style="font-size:14px; color:#6b5a4c; margin-top:2px;">{{ job.company }} &middot; {{ job.location }}</div>

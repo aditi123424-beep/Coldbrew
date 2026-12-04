@@ -81,6 +81,7 @@ def group_by_track(jobs: list[Job], cfg: dict, now: datetime) -> list[Section]:
     for job in jobs:
         track = job.ai_track if job.ai_track in sections else OTHER_TRACK
         sections.setdefault(track, Section(track)).jobs.append({
+            "id": job.id,
             "title": job.title,
             "company": job.company,
             "location": job.location or "Location not listed",

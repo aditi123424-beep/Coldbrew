@@ -12,7 +12,7 @@ No new jobs today. Coldbrew keeps watching.
 
 {{ job.title }}
 {{ job.company }} · {{ job.location }}
-{{ "High" if job.fit == "high" else "Medium" }} fit · {{ job.age }}{% if job.timing %} · {{ job.timing }}{% endif %}
+{{ "High" if job.fit == "high" else "Medium" }} fit · {{ job.age }}{% if job.timing %} · {{ job.timing }}{% endif %} · #{{ job.id }}
 
 {% if job.reason %}
 {{ job.reason }}

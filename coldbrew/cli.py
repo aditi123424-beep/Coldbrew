@@ -17,10 +17,16 @@ Usage:
         show stored jobs and why they got their verdict
     python -m coldbrew.cli classify [--dry-run] [--limit N] [--yes]
         ask Claude to judge and tag every pass/review job not yet classified
-    python -m coldbrew.cli auth gmail
-        one-time Google sign-in so Coldbrew can email you the digest
+    python -m coldbrew.cli auth google
+        one-time Google sign-in (email the digest, keep your tracker sheet)
     python -m coldbrew.cli digest [--send]
         build the digest of new kept jobs; preview in your browser, or --send it
+    python -m coldbrew.cli mark <job#> <status> [--note "..."]
+        record what you did: saved, applied, interviewing, offer, rejected...
+    python -m coldbrew.cli tracker
+        your pipeline: counts per status and recent applications
+    python -m coldbrew.cli sheets setup | sync
+        create your Google Sheet tracker, or sync it both ways now
 
 Example:
     python -m coldbrew.cli companies add greenhouse anthropic
@@ -42,7 +48,7 @@ from rich.console import Console
 from rich.progress import Progress
 from rich.table import Table
 
-from coldbrew import costs, gmail, pipeline, sources
+from coldbrew import costs, gmail, google_auth, pipeline, sheets, sources
 from coldbrew.config import load_config
 from coldbrew.db import store
 from coldbrew.db.store import PROJECT_ROOT
@@ -67,6 +73,7 @@ def format_age(hours: float | None) -> str:
 
 def print_jobs(jobs: list[Job], title: str, show_reasons: bool = True) -> None:
     table = Table(title=title, show_lines=show_reasons)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
     table.add_column("Posted", justify="right", style="cyan", no_wrap=True)
     table.add_column("Status", no_wrap=True)
     table.add_column("Company", style="magenta")
@@ -78,6 +85,7 @@ def print_jobs(jobs: list[Job], title: str, show_reasons: bool = True) -> None:
     for job in jobs:
         status = job.filter_status or "-"
         row = [
+            str(job.id),
             format_age(job.hours_since_posted()),
             f"[{STATUS_STYLE.get(status, 'white')}]{status}[/]",
             job.company, job.title, job.location,
@@ -287,6 +295,7 @@ def cmd_filter(company: str | None) -> int:
 def print_kept(jobs: list[Job], title: str) -> None:
     """The view you'll actually use: Claude's keepers with their tags."""
     table = Table(title=title, show_lines=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
     table.add_column("Posted", justify="right", style="cyan", no_wrap=True)
     table.add_column("Fit", no_wrap=True)
     table.add_column("Company", style="magenta")
@@ -297,6 +306,7 @@ def print_kept(jobs: list[Job], title: str) -> None:
     for job in jobs:
         fit_style = "green" if job.ai_fit == "high" else "yellow"
         table.add_row(
+            str(job.id),
             format_age(job.hours_since_posted()),
             f"[{fit_style}]{job.ai_fit}[/]",
             job.company,
@@ -412,9 +422,9 @@ def cmd_classify(dry_run: bool, limit: int | None, yes: bool) -> int:
     return 0
 
 
-GMAIL_SETUP = """[bold]One-time Gmail setup[/bold] (about 10 minutes):
+GOOGLE_SETUP = """[bold]One-time Google setup[/bold] (about 10 minutes):
   1. https://console.cloud.google.com -> create a project (any name, e.g. Coldbrew)
-  2. APIs & Services -> Library -> "Gmail API" -> Enable
+  2. APIs & Services -> Library -> enable "Gmail API" and "Google Sheets API"
   3. Google Auth platform -> Branding: app name Coldbrew, your email as support contact
      Audience: user type External, then add your own Gmail address under Test users
   4. Clients -> Create client -> Application type: Desktop app -> Create -> Download JSON
@@ -422,21 +432,21 @@ GMAIL_SETUP = """[bold]One-time Gmail setup[/bold] (about 10 minutes):
   6. Run this command again."""
 
 
-def cmd_auth_gmail() -> int:
-    if not gmail.CREDENTIALS_PATH.exists():
-        console.print(GMAIL_SETUP.format(root=PROJECT_ROOT))
+def cmd_auth_google() -> int:
+    if not google_auth.CREDENTIALS_PATH.exists():
+        console.print(GOOGLE_SETUP.format(root=PROJECT_ROOT))
         return 1
     console.print("Opening your browser to sign in to Google...")
     console.print("[dim]Google may warn that the app isn't verified: that's your own app. "
-                  "Click Continue to approve.[/dim]")
+                  "Click Continue, and tick both permissions.[/dim]")
     try:
-        gmail.sign_in()
-    except gmail.GmailNotReady as e:
+        google_auth.sign_in()
+    except google_auth.GoogleNotReady as e:
         console.print(f"[red]{e}[/red]")
         return 1
-    console.print(f"[green]Signed in.[/green] Saved {gmail.TOKEN_PATH.name} (git-ignored). "
-                  "Coldbrew can now send email as you, and nothing else.")
-    console.print("[dim]Next: python -m coldbrew.cli digest[/dim]")
+    console.print(f"[green]Signed in.[/green] Saved {google_auth.TOKEN_PATH.name} (git-ignored). Coldbrew can "
+                  "send email as you and use files it creates in your Drive, nothing else.")
+    console.print("[dim]Next: python -m coldbrew.cli sheets setup[/dim]")
     return 0
 
 
@@ -467,7 +477,7 @@ def cmd_digest(send: bool) -> int:
 
     try:
         message_id = gmail.send(gmail.build_message(to, digest.subject, digest.html, digest.text))
-    except gmail.GmailNotReady as e:
+    except google_auth.GoogleNotReady as e:
         console.print(f"[red]{e}[/red]")
         return 1
     except Exception as e:  # network or Gmail API error: report it, mark nothing
@@ -479,6 +489,96 @@ def cmd_digest(send: bool) -> int:
     store.mark_digested(conn, digest.job_ids)
     store.log_run(conn, "digest", "gmail", fetched=count, new=count, duplicates=0, invalid=0)
     console.print(f"[green]Sent to {to}[/green] (Gmail id {message_id}). {count} jobs marked as emailed.")
+
+    if cfg["sheets"]["sync_after_digest"] and os.environ.get("SHEET_ID", "").strip():
+        # The email already went out, so a sync problem is a warning, not a failure.
+        if run_sheet_sync(conn, cfg) != 0:
+            console.print("[yellow]The digest was sent; only the sheet sync failed. Retry with: sheets sync[/yellow]")
+    return 0
+
+
+def cmd_mark(job_id: int, status: str, note: str | None) -> int:
+    conn = store.connect()
+    job = store.get_job(conn, job_id)
+    if not job:
+        console.print(f"[red]No job #{job_id}.[/red] Job numbers are in the digest and in `jobs`.")
+        return 1
+    today = sheets.today_in(load_config()["digest"]["timezone"])
+    store.set_status(conn, job_id, status, note, today)
+    job = store.get_job(conn, job_id)
+    console.print(f"#{job_id} [bold]{job.title}[/bold] at {job.company}: [green]{status}[/green]"
+                  + (f" (applied {job.applied_at})" if job.applied_at else "")
+                  + (f"\n  [dim]Notes: {job.notes}[/dim]" if job.notes else ""))
+    if os.environ.get("SHEET_ID", "").strip():
+        console.print("[dim]Your sheet picks this up at the next sync (after a digest, or: sheets sync).[/dim]")
+    return 0
+
+
+def cmd_tracker() -> int:
+    conn = store.connect()
+    jobs = store.jobs_for_tracker(conn)
+    if not jobs:
+        console.print("Nothing tracked yet: jobs appear here once they're in a digest or you `mark` them.")
+        return 0
+    counts = Counter(j.status or "new" for j in jobs)
+    console.print("  ·  ".join(f"{counts[s]} {s}" for s in store.STATUSES if counts[s]))
+    active = [j for j in jobs if j.status in ("saved", "applied", "interviewing", "offer")]
+    if active:
+        table = Table(title="In progress")
+        for col in ("#", "Status", "Company", "Title", "Applied", "Notes"):
+            table.add_column(col)
+        for j in sorted(active, key=lambda j: store.STATUSES.index(j.status), reverse=True):
+            table.add_row(str(j.id), j.status, j.company, j.title, j.applied_at or "", j.notes or "")
+        console.print(table)
+    return 0
+
+
+def sheet_id_or_none() -> str | None:
+    sheet_id = os.environ.get("SHEET_ID", "").strip()
+    if not sheet_id:
+        console.print("[red]No SHEET_ID in .env.[/red] Create your tracker with: python -m coldbrew.cli sheets setup")
+    return sheet_id or None
+
+
+def run_sheet_sync(conn, cfg: dict) -> int:
+    sheet_id = sheet_id_or_none()
+    if not sheet_id:
+        return 1
+    try:
+        plan = sheets.sync(conn, sheets.service(), sheet_id, cfg["digest"]["timezone"])
+    except google_auth.GoogleNotReady as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    except Exception as e:  # network or Sheets API error; nothing in the database changed
+        console.print(f"[red]Google Sheets didn't accept the sync:[/red] {e}")
+        return 1
+    console.print(f"Sheet synced: {len(plan.new_rows)} new rows · {len(plan.cell_updates)} rows updated · "
+                  f"{len(plan.db_updates)} changes from the sheet saved here")
+    for line in plan.conflicts + plan.warnings:
+        console.print(f"  [yellow]{line}[/yellow]")
+    if plan.deleted:
+        console.print(f"  [dim]{plan.deleted} jobs whose rows you deleted were left out.[/dim]")
+    return 0
+
+
+def cmd_sheets(action: str) -> int:
+    cfg = load_config()
+    conn = store.connect()
+    if action == "sync":
+        return run_sheet_sync(conn, cfg)
+
+    if os.environ.get("SHEET_ID", "").strip():
+        console.print("You already have a tracker (SHEET_ID is set in .env). "
+                      "To start over, remove SHEET_ID from .env first.")
+        return 1
+    try:
+        sheet_id, url = sheets.create_tracker(sheets.service(), cfg["sheets"]["title"])
+    except google_auth.GoogleNotReady as e:
+        console.print(f"[red]{e}[/red]")
+        return 1
+    console.print(f"[green]Created your tracker:[/green] {url}")
+    console.print(f"Add this line to .env so Coldbrew can find it:\n\n  SHEET_ID={sheet_id}\n")
+    console.print("[dim]Then fill it with: python -m coldbrew.cli sheets sync[/dim]")
     return 0
 
 
@@ -530,8 +630,18 @@ def main() -> int:
     cl.add_argument("--limit", type=int, help="Only classify this many (newest first)")
     cl.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
 
-    au = sub.add_parser("auth", help="Sign in to a service")
-    au.add_argument("service", choices=["gmail"])
+    au = sub.add_parser("auth", help="Sign in to Google (Gmail + your tracker sheet)")
+    au.add_argument("service", choices=["google", "gmail"], help="both do the same: one Google sign-in")
+
+    mk = sub.add_parser("mark", help="Record what you did with a job")
+    mk.add_argument("job_id", type=int, help="the job's # (in the digest and in `jobs`)")
+    mk.add_argument("status", choices=store.STATUSES)
+    mk.add_argument("--note", help="Replace this job's notes")
+
+    sub.add_parser("tracker", help="Your pipeline: counts per status and what's in progress")
+
+    sh = sub.add_parser("sheets", help="Your Google Sheet tracker")
+    sh.add_argument("action", choices=["setup", "sync"])
 
     dg = sub.add_parser("digest", help="Build the digest email; preview it, or --send it")
     dg.add_argument("--send", action="store_true", help="Email it to DIGEST_TO (default: preview only)")
@@ -558,7 +668,13 @@ def main() -> int:
     if args.command == "classify":
         return cmd_classify(args.dry_run, args.limit, args.yes)
     if args.command == "auth":
-        return cmd_auth_gmail()
+        return cmd_auth_google()
+    if args.command == "mark":
+        return cmd_mark(args.job_id, args.status, args.note)
+    if args.command == "tracker":
+        return cmd_tracker()
+    if args.command == "sheets":
+        return cmd_sheets(args.action)
     if args.command == "digest":
         return cmd_digest(args.send)
     return 1

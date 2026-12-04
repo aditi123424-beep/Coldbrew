@@ -47,6 +47,9 @@ ADDED_COLUMNS = {
         "posted_approx": "INTEGER NOT NULL DEFAULT 0", "company_id": "INTEGER",
         # Phase 6
         "digested_at": "TEXT",
+        # Phase 7
+        "status": "TEXT", "status_changed_at": "TEXT", "applied_at": "TEXT", "notes": "TEXT",
+        "sheet_status": "TEXT", "sheet_notes": "TEXT",
     },
     "runs": {
         # Phase 3
@@ -385,3 +388,53 @@ def mark_digested(conn: sqlite3.Connection, job_ids: list[int]) -> None:
 def last_runs_since(conn: sqlite3.Connection, since: str) -> list[sqlite3.Row]:
     """Runs since a point in time, for the digest's "what happened" footer."""
     return conn.execute("SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at", (since,)).fetchall()
+
+
+# --- Application tracking (Phase 7) ----------------------------------------
+
+# Your pipeline, in order. "new" is stored as NULL: every job starts there.
+STATUSES = ("new", "saved", "applied", "interviewing", "offer", "rejected", "not interested")
+
+
+def get_job(conn: sqlite3.Connection, job_id: int) -> Job | None:
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return Job.model_validate(dict(row)) if row else None
+
+
+def set_status(conn: sqlite3.Connection, job_id: int, status: str, notes: str | None = None,
+               today: str | None = None) -> None:
+    """Change a job's status (and optionally its notes). The first time a job
+    becomes "applied", today's date is recorded as applied_at."""
+    if status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}; use one of: {', '.join(STATUSES)}")
+    now = datetime.now(timezone.utc)
+    today = today or now.date().isoformat()
+    with conn:
+        # Inside an UPDATE, column names on the right of "=" mean the row's OLD
+        # values, so we can compare old and new status in the same statement.
+        conn.execute(
+            """UPDATE jobs SET
+                   status_changed_at = CASE WHEN COALESCE(status, 'new') != ? THEN ? ELSE status_changed_at END,
+                   status = ?,
+                   applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END,
+                   notes = COALESCE(?, notes)
+               WHERE id = ?""",
+            (status, now.isoformat(), None if status == "new" else status, status, today, notes, job_id),
+        )
+
+
+def jobs_for_tracker(conn: sqlite3.Connection) -> list[Job]:
+    """Jobs that belong in your tracker: everything emailed to you, plus anything
+    you've given a status by hand. Newest first."""
+    rows = conn.execute(
+        """SELECT * FROM jobs WHERE digested_at IS NOT NULL OR status IS NOT NULL
+           ORDER BY COALESCE(digested_at, status_changed_at) DESC, id DESC"""
+    )
+    return [Job.model_validate(dict(row)) for row in rows]
+
+
+def mark_synced(conn: sqlite3.Connection, synced: list[tuple[int, str, str]]) -> None:
+    """Remember what the sheet now says for each job: (job_id, status, notes)."""
+    with conn:
+        conn.executemany("UPDATE jobs SET sheet_status = ?, sheet_notes = ? WHERE id = ?",
+                         [(status, notes, job_id) for job_id, status, notes in synced])

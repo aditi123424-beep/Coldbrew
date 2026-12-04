@@ -35,6 +35,13 @@ class Job(BaseModel):
     ai_fit: str | None = None
     ai_track: str | None = None
     ai_error: str | None = None
+    digested_at: datetime | None = None
+    # Your application tracking (Phase 7); status None means "new"
+    status: str | None = None
+    applied_at: str | None = None
+    notes: str | None = None
+    sheet_status: str | None = None   # what the Google Sheet said at the last sync
+    sheet_notes: str | None = None
 
     @field_validator("filter_reasons", mode="before")
     @classmethod
