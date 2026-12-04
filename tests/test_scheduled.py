@@ -134,7 +134,8 @@ def test_run_keeps_going_after_a_failed_step(conn, monkeypatch):
 def test_workflow_file():
     wf = yaml.safe_load(open(cli.PROJECT_ROOT / ".github/workflows/coldbrew.yml"))
     triggers = wf[True]   # YAML reads the bare key `on` as True
-    assert triggers["schedule"][0]["timezone"] == "America/New_York"
+    # Plain UTC cron: the schedule never fired with a timezone: line.
+    assert triggers["schedule"] == [{"cron": "23 13,18,23 * * *"}]
     assert wf["concurrency"] == {"group": "coldbrew", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write"}
     steps = wf["jobs"]["run"]["steps"]

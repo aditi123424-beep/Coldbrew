@@ -18,14 +18,16 @@ name: Coldbrew
 
 on:
   schedule:
-    # minute hour day-of-month month day-of-week, in New York time.
+    # minute hour day-of-month month day-of-week, in UTC (GitHub's clock).
+    # 13,18,23 UTC = 8:23am, 1:23pm, 6:23pm New York time in winter (EST);
+    # during daylight saving (EDT) each run is an hour later in local time.
+    # Plain UTC because the schedule never fired with a timezone: line.
     # :23 rather than :00 because GitHub is busiest (and slowest to start
     # scheduled runs) at the top of each hour.
     # GitHub registers a schedule when a commit changes this line on the
     # default branch. If scheduled runs ever stop appearing, changing the
     # minute and pushing re-activates them.
-    - cron: "23 8,13,18 * * *"
-      timezone: "America/New_York"
+    - cron: "23 13,18,23 * * *"
   workflow_dispatch: {}   # adds a "Run workflow" button for running it by hand
 
 # Never two runs at once: both would load the same database, and the second
