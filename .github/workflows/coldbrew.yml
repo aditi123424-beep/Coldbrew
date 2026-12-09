@@ -19,17 +19,18 @@ name: Coldbrew
 on:
   schedule:
     # minute hour day-of-month month day-of-week, in UTC (GitHub's clock).
-    # 13,22 UTC = 8:23am and 5:23pm New York time in winter (EST);
-    # during daylight saving (EDT) each run is an hour later in local time.
+    # 13:23 UTC = 8:23am New York time in winter (EST);
+    # during daylight saving (EDT) it runs an hour later in local time.
+    # For twice a day, list two hours: "23 13,22 * * *" adds 5:23pm.
     # Plain UTC because the schedule never fired with a timezone: line.
     # :23 rather than :00 because GitHub is busiest (and slowest to start
     # scheduled runs) at the top of each hour.
     # GitHub registers a schedule when a commit changes this line on the
     # default branch. If scheduled runs ever stop appearing, changing the
     # minute and pushing re-activates them.
-    # Twice a day keeps a private repo well inside GitHub's 2,000 free
-    # minutes a month (each run takes ~19 minutes).
-    - cron: "23 13,22 * * *"
+    # Once a day uses about 570 of a private repo's 2,000 free minutes
+    # a month (each run takes ~19 minutes).
+    - cron: "23 13 * * *"
   workflow_dispatch: {}   # adds a "Run workflow" button for running it by hand
 
 # Never two runs at once: both would load the same database, and the second
@@ -52,7 +53,7 @@ jobs:
 
       # A new copy made from the template starts its schedule straight away,
       # before its owner has added any secrets. Skip quietly until they have,
-      # instead of failing (and emailing them) twice a day.
+      # instead of failing (and emailing them) every day.
       - name: Check this copy is set up
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

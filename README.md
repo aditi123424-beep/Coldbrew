@@ -2,7 +2,7 @@
 
 *A personal job-search agent that brews quietly in the background.*
 
-Twice a day, Coldbrew checks about 1,400 startup job boards and the funding news. It keeps the early-career roles worth applying to and emails you a short digest. When you find a company you like, it researches it and drafts a cold email for you to approve. It **never sends anything to a company**: approved drafts wait in your Gmail Drafts folder.
+Every morning, Coldbrew checks about 1,400 startup job boards and the funding news. It keeps the early-career roles worth applying to and emails you a short digest. When you find a company you like, it researches it and drafts a cold email for you to approve. It **never sends anything to a company**: approved drafts wait in your Gmail Drafts folder.
 
 ![A real outreach draft: the agent researches Pure, every fact is checked, and the draft waits for approval](docs/demo.gif)
 
@@ -49,7 +49,7 @@ flowchart TD
     YOU --> GATE
     GATE -->|yes| DRAFTS["Gmail Drafts<br/>never sent"]
 
-    subgraph Cloud ["GitHub Actions · twice a day"]
+    subgraph Cloud ["GitHub Actions · every morning"]
         RULES
         CLASSIFY
         JUDGE
@@ -168,7 +168,7 @@ python -m coldbrew.cli db push
 
 Until the `ANTHROPIC_API_KEY` secret exists, scheduled runs in your copy skip themselves with a note instead of failing.
 
-The workflow (`.github/workflows/coldbrew.yml`) runs at 13:23 and 22:23 UTC, which is 8:23 am and 5:23 pm in New York in winter. Each run takes about 19 minutes, so twice a day uses about 1,100 of a private repo's 2,000 free GitHub Actions minutes a month. Change the `cron` line for your own time zone. GitHub only registers a schedule change when the line changes and is pushed. Use **Actions → Coldbrew → Run workflow** to run it by hand.
+The workflow (`.github/workflows/coldbrew.yml`) runs once a day at 13:23 UTC, which is 8:23 am in New York in winter. Each run takes about 19 minutes, so that's about 570 of a private repo's 2,000 free GitHub Actions minutes a month. Change the `cron` line for your own time zone, or list two hours (`23 13,22 * * *`) for a second run each evening. GitHub only registers a schedule change when the line changes and is pushed. Use **Actions → Coldbrew → Run workflow** to run it by hand.
 
 ### 5. Outreach drafts (optional)
 
