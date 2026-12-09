@@ -248,6 +248,32 @@ categories:
     - security
     - SRE
     - DevOps
+  # Always rejected, even when the title also has an include word
+  # ("Field Sales Manager" has "sales", but it's still out). For
+  # commission-driven, on-the-road selling, not inside sales like SDR or AE.
+  never_titles:
+    - field sales
+    - outside sales
+    - door to door
+    - door-to-door
+    - canvasser
+    - canvassing
+    - in-home sales
+    - route sales
+    - territory sales
+    - field SDR
+    - field account executive
+  # Rejected if the description says any of these. Kept to phrases that only
+  # mean "your pay is all commission", so a normal "base salary plus
+  # commission" role is left for Claude to judge. "Door to door" isn't here:
+  # SDR postings often list it as useful past experience.
+  never_phrases:
+    - commission only
+    - commission-only
+    - 100% commission
+    - straight commission
+    - commission-based pay
+    - commission-based compensation
 
 # ---------------------------------------------------------------------------
 # Phase 4: Claude classifier

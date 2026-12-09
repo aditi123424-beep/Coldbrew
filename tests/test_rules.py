@@ -10,7 +10,7 @@ import pytest
 from coldbrew.config import load_config
 from coldbrew.filters.rules import (
     PASS, REJECT, REVIEW,
-    check_category, check_experience, check_location, check_undergrad, evaluate,
+    check_category, check_experience, check_location, check_pay, check_undergrad, evaluate,
 )
 from coldbrew.models import Job
 from coldbrew.text import html_to_text
@@ -77,6 +77,33 @@ def test_experience_titles(title, description, expected):
 ])
 def test_undergrad(description, expected):
     assert check_undergrad(description, CFG).status == expected
+
+
+# --- Commission and field sales ----------------------------------------------
+@pytest.mark.parametrize("title, expected", [
+    ("Field Sales Manager", REJECT),                           # beats the "sales" include word
+    ("Outside Sales Representative", REJECT),
+    ("Door-to-Door Sales Associate", REJECT),
+    ("Canvasser", REJECT),
+    ("Territory Sales Associate - Northeast Region", REJECT),
+    ("Field Account Executive (Territory Manager) - Atlanta", REJECT),
+    ("Sales Development Representative", PASS),                # inside sales stays
+    ("Account Executive", PASS),
+])
+def test_never_titles(title, expected):
+    assert check_category(title, CFG).status == expected
+
+
+@pytest.mark.parametrize("description, expected", [
+    ("This is a 100% commission role with unlimited earning potential.", REJECT),
+    ("Compensation: commission-only.", REJECT),
+    # Door to door is caught by the title; SDR postings list it as past experience.
+    ("Outbound experience (SDR, door-to-door, recruiting) is helpful.", PASS),
+    ("Base salary of $60,000 plus commission.", PASS),         # Claude judges these
+    ("Competitive base with uncapped commission (OTE $90k).", PASS),
+])
+def test_pay(description, expected):
+    assert check_pay(description, CFG).status == expected
 
 
 # --- Location --------------------------------------------------------------

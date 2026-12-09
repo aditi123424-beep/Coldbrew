@@ -4,11 +4,12 @@ Guiding principle: only REJECT when sure. A wrong reject is a job you never see;
 a wrong pass/review only costs a few cents of Claude time in Phase 4. So anything
 ambiguous becomes REVIEW.
 
-Four checks, each returning a CheckResult:
+Five checks, each returning a CheckResult:
   location    (location text)
   category    (title)
   experience  (title + description)
   undergrad   (description)
+  pay         (description: commission-only pay)
 evaluate() combines them: any REJECT -> REJECT, else any REVIEW -> REVIEW, else PASS.
 """
 
@@ -118,6 +119,10 @@ def check_location(location: str, cfg: dict) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 def check_category(title: str, cfg: dict) -> CheckResult:
+    # Checked first: these beat include words ("Field Sales Manager" has "sales").
+    never = find_any(title, cfg["categories"].get("never_titles", []))
+    if never:
+        return CheckResult("category", REJECT, f"'{never.group()}' role")
     include = find_any(title, cfg["categories"]["include"])
     exclude = find_any(title, cfg["categories"]["exclude"])
     if include and not exclude:
@@ -127,6 +132,15 @@ def check_category(title: str, cfg: dict) -> CheckResult:
     if include and exclude:
         return CheckResult("category", REVIEW, f"mixed title: '{include.group()}' and '{exclude.group()}'")
     return CheckResult("category", REVIEW, "title doesn't match a known category")
+
+
+def check_pay(description: str, cfg: dict) -> CheckResult:
+    """Reject roles whose description says pay is all commission.
+    Base-plus-commission roles pass here; Claude judges those."""
+    phrase = find_any(description, cfg["categories"].get("never_phrases", []))
+    if phrase:
+        return CheckResult("pay", REJECT, f"'{phrase.group()}' in description")
+    return CheckResult("pay", PASS, "no commission-only language")
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +311,7 @@ def evaluate(job: Job, cfg: dict | None = None) -> Verdict:
         check_category(job.title, cfg),
         check_experience(job.title, description, cfg),
         check_undergrad(description, cfg),
+        check_pay(description, cfg),
     ]
     statuses = {r.status for r in results}
     status = REJECT if REJECT in statuses else REVIEW if REVIEW in statuses else PASS

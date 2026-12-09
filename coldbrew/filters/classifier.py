@@ -105,6 +105,8 @@ Set keep=true only if ALL of these hold:
 
 4. Location. At least one location is in: {cities}; anywhere in these states: {states}; or remote within the US. Every other location is not kept. If the location only says "Remote", use the description to decide whether US-based candidates are eligible.
 
+5. Not commission-driven field sales. Do not keep field, outside, territory or route sales; door-to-door or in-home selling; canvassing; or any role paid mostly or entirely by commission (commission-only, "unlimited earning potential" with little or no base pay, typical of insurance, solar, home-improvement or timeshare sales). Office-based sales roles with a real base salary, such as SDR, BDR, account executive or account manager, are fine.
+
 Work authorization and start dates never matter: do not reject for either.
 
 Tags (fill these in even when keep=false):
