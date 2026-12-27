@@ -307,9 +307,11 @@ classifier:
   max_tokens: 2048     # ceiling on Claude's reply (its brief reasoning + the JSON)
   concurrency: 5       # how many jobs to send at once
   # Scheduled runs classify at most this many jobs (newest postings first),
-  # about 5 minutes and ~$0.20, so a backlog can't push a run past GitHub's
-  # 45-minute limit. The rest wait for the next run. Manual `classify` has no cap.
-  run_max_jobs: 500
+  # about 3 minutes and ~$0.09. The rest wait for the next run. At one run a day,
+  # 300 keeps a month near $4.70 in total, under monthly_cap_usd; 500 came to
+  # about $6.50 and hit the cap on 2026-12-23. It also stops a backlog pushing a
+  # run past GitHub's 45-minute limit. Manual `classify` has no cap.
+  run_max_jobs: 300
   # Ask before a single run that would cost more than this (USD).
   confirm_above_usd: 0.50
 

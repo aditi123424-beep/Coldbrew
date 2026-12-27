@@ -98,7 +98,7 @@ Coldbrew uses your own Claude API key. Most steps are free. Rough costs:
 | Hiring signals | ~2.5¢ a run |
 | One researched outreach draft (Sonnet) | ~3–10¢, stopped at 60¢ by a budget limit |
 
-`config.yaml` warns you when a month passes `monthly_cap_usd` ($5 by default). The first few runs on a new copy cost more while they work through the backlog of existing jobs (500 per run).
+`config.yaml` warns you when a month passes `monthly_cap_usd` ($5 by default). The first few runs on a new copy cost more while they work through the backlog of existing jobs (300 per run).
 
 ---
 
